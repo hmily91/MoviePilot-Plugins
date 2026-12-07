@@ -1,0 +1,17 @@
+{
+  "id": "ElectricityDaily",
+  "name": "电费日报",
+  "description": "每日模拟网上国网 App 登录取数，推送用电量、账户余额与阶梯电量剩余，避开网页限流。",
+  "version": "1.1.2",
+  "icon": "https://raw.githubusercontent.com/hmily91/MoviePilot-Plugins/main/icons/electricitydaily.png",
+  "author": "hmily",
+  "author_url": "https://github.com/hmily91/MoviePilot-Plugins",
+  "level": 1,
+  "labels": "生活工具",
+  "system_version": ">=3.0.0",
+  "v3": true,
+  "has_page": false,
+  "history": {
+    "v1.1.2": "修复插件图标未变更生效：同步修正主类 plugin_icon 并补齐插件元数据。"
+  }
+}

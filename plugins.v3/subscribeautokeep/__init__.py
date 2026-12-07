@@ -94,9 +94,9 @@ class SubscribeAutoKeep(_PluginBase):
 
     plugin_name = "订阅自动保种助手"
     plugin_desc = "发现同季同分辨率的整季全集时，清理旧订阅及其种子/文件/记录，再下载整包以便保种与刮削"
-    plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.2.1"
-    plugin_author = "hmily91"
+    plugin_icon = "https://raw.githubusercontent.com/hmily91/MoviePilot-Plugins/main/icons/subscribeautokeep.png"
+    plugin_version = "3.2.2"
+    plugin_author = "hmily"
     author_url = "https://github.com/hmily91/MoviePilot-Plugins"
     plugin_config_prefix = "subscribeautokeep_"
     plugin_order = 50

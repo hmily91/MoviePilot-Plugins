@@ -85,8 +85,8 @@ class ElectricityDaily(_PluginBase):
 
     plugin_name = "电费日报"
     plugin_desc = "每日模拟网上国网 App 登录取数，推送用电量、余额与阶梯电量剩余，避开网页限流。"
-    plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.1.1"
+    plugin_icon = "https://raw.githubusercontent.com/hmily91/MoviePilot-Plugins/main/icons/electricitydaily.png"
+    plugin_version = "1.1.2"
     plugin_author = "hmily"
     author_url = "https://github.com/hmily91/MoviePilot-Plugins"
     plugin_config_prefix = "electricitydaily_"

@@ -1883,8 +1883,8 @@ class StreamingNewAlert(_PluginBase):
     # ---------------------------- 插件元信息 ----------------------------
     plugin_name = "影视平台上新提醒"
     plugin_desc = "监控爱奇艺 / 优酷 / 腾讯视频的电影与电视剧上新，用 TMDB 核对真实上线日期，只推送近 N 天内已上线且可在平台播放的正片，按平台分组推送提醒并永久去重。"
-    plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.3.0"
+    plugin_icon = "https://raw.githubusercontent.com/hmily91/MoviePilot-Plugins/main/icons/streamingnewalert.png"
+    plugin_version = "1.3.1"
     plugin_author = "hmily"
     author_url = "https://github.com/hmily91/MoviePilot-Plugins"
     plugin_config_prefix = "streamingnew_"

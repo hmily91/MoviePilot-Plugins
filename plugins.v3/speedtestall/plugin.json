@@ -1,0 +1,75 @@
+{
+  "id": "SpeedTestAll",
+  "name": "全能测速",
+  "description": "接入科技大学、爱快官方、测速网、东北大学、南京大学五个测速节点，测量延迟与下载速率，支持定时执行、立即运行一次与结果通知。",
+  "version": "1.0.0",
+  "icon": "https://raw.githubusercontent.com/hmily91/MoviePilot-Plugins/main/icons/speedtestall.png",
+  "author": "hmily",
+  "author_url": "https://github.com/hmily91/MoviePilot-Plugins",
+  "level": 1,
+  "labels": "工具,测速,网络,通知",
+  "system_version": ">=3.0.0",
+  "v3": true,
+  "has_page": false,
+  "history": {
+    "v1.0.0": "首次发布：五节点（科技大学/爱快官方/测速网/东北大学/南京大学）延迟与下载测速、Cron 定时、配置页「立即运行一次」按钮、结果通知与历史报告持久化。"
+  },
+  "config": {
+    "enabled": false,
+    "cron": "0 8 * * *",
+    "nodes": ["ustc", "ikuai", "speedtestnet", "neu", "nju"],
+    "duration": 5,
+    "notify": true,
+    "timeout": 10
+  },
+  "schema": {
+    "type": "object",
+    "properties": {
+      "enabled": {
+        "type": "boolean",
+        "title": "启用插件",
+        "description": "关闭后不再执行定时测速，仍可手动立即运行",
+        "default": false
+      },
+      "cron": {
+        "type": "string",
+        "title": "Cron 定时表达式",
+        "description": "5 段：分 时 日 月 周，如 0 8 * * * = 每天 08:00",
+        "default": "0 8 * * *"
+      },
+      "nodes": {
+        "type": "array",
+        "title": "参与测速的节点",
+        "description": "可选值：ustc 科技大学 / ikuai 爱快官方 / speedtestnet 测速网 / neu 东北大学 / nju 南京大学",
+        "items": {
+          "type": "string",
+          "enum": ["ustc", "ikuai", "speedtestnet", "neu", "nju"]
+        },
+        "default": ["ustc", "ikuai", "speedtestnet", "neu", "nju"]
+      },
+      "duration": {
+        "type": "integer",
+        "title": "单节点下载采样秒数",
+        "description": "1-30 秒，越大越接近真实带宽",
+        "minimum": 1,
+        "maximum": 30,
+        "default": 5
+      },
+      "notify": {
+        "type": "boolean",
+        "title": "推送测速结果通知",
+        "description": "每轮测速完成后通过 MoviePilot 原生通知通道推送汇总",
+        "default": true
+      },
+      "timeout": {
+        "type": "integer",
+        "title": "单请求超时秒数",
+        "description": "3-60 秒，节点不可达时按该秒数跳过",
+        "minimum": 3,
+        "maximum": 60,
+        "default": 10
+      }
+    },
+    "required": ["enabled"]
+  }
+}
