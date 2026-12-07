@@ -2,8 +2,9 @@
 全能测速（MoviePilot V3 插件）
 
 对 5 个公开测速节点（科技大学 / 爱快官方 / 测速网 / 东北大学 / 南京大学）
-逐个测量网络延迟与下载速率，结果写入插件数据，并通过 MoviePilot 原生
-通知通道推送。支持 Cron 定时执行，也支持配置页「立即运行一次」按钮。
+逐个测量延迟、下载速率与上传速率，结果写入插件数据，并通过 MoviePilot
+原生通知通道推送。支持 IPv4/IPv6 双栈、Cron 定时，以及配置页
+「立即运行一次」按钮。
 
 严格遵循 MoviePilot V3 插件合同：
     - 主类继承 app.sdk.plugin._PluginBase，定义在目录的 __init__.py；
@@ -11,15 +12,20 @@
     - 配置走 update_config / get_config，运行状态走 save_data / get_data；
     - 配置页按钮用 props.onclick 字符串函数 + window.MoviePilotAPI.post；
     - get_api() 的 auth 必须是字符串 "bear"，布尔值会静默走 apikey 鉴权；
-    - 不依赖第三方包，仅使用 Python 标准库（urllib / json / time）。
+    - 不依赖第三方包，仅使用 Python 标准库。
 """
 
 from __future__ import annotations
 
+import http.client
 import json
+import os
+import socket
+import ssl
 import time
+import urllib.error
 import urllib.request
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from app.sdk.plugin import _PluginBase
 
@@ -37,50 +43,95 @@ ICON_URL = (
     "main/icons/speedtestall.png"
 )
 REPORT_DATA_KEY = "speedtestall_last_report"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+# Ookla（speedtest.net）公共服务器发现接口。必须带完整浏览器 UA，
+# 简写 UA 会被 CDN 返回 403。
+OOKLA_SERVERS_API = (
+    "https://www.speedtest.net/api/js/servers"
+    "?engine=js&https_functional=true&limit=10"
+)
 
 # ---------------------------------------------------------------------------
-# 内置节点。kind=librespeed 使用 LibreSpeed 的 garbage.php 下载探针；
-# kind=ookla 先向 speedtest.net 公共服务器列表 API 取一台近端服务器，
-# 再把 upload.php 换成 download.php 作为下载探针（爱快官方测速同样基于该机制）。
+# 内置节点。
+#   hosts     : IPv4 / IPv6 两个入口；科技大学有专用 IPv6 域名 test6。
+#   protocol  : librespeed 用 garbage.php + empty.php；ookla 用
+#               latency.txt + download?size= + upload.php。
+#   *_paths   : 按优先级排列的候选路径，逐个探测直到拿到有效数据（校园站点
+#               后端路径经常迁移，硬编码单一路径是此前大面积失败的主因）。
+#   fallback  : 自身不可达时改用 speedtest.net 近端服务器，结果中标注 via。
 # ---------------------------------------------------------------------------
 NODES: list[dict[str, Any]] = [
     {
         "id": "ustc",
         "name": "科技大学",
-        "kind": "librespeed",
-        "home": "http://test.ustc.edu.cn/",
-        "ping": "http://test.ustc.edu.cn/",
-        "download": "http://test.ustc.edu.cn/garbage.php?ckSize=20",
+        "protocol": "librespeed",
+        "hosts": {
+            "ipv4": "http://test.ustc.edu.cn/",
+            "ipv6": "http://test6.ustc.edu.cn/",
+        },
+        "ping_paths": ["backend/empty.php", "empty.php"],
+        "download_paths": [
+            "backend/garbage.php?ckSize=20",
+            "garbage.php?ckSize=20",
+        ],
+        "upload_paths": ["backend/empty.php", "empty.php"],
+        "fallback": True,
     },
     {
         "id": "ikuai",
         "name": "爱快官方",
-        "kind": "ookla",
-        "home": "https://www.speedtest.net/",
-        "ping": "https://www.speedtest.net/",
+        "protocol": "ookla",
+        "hosts": {
+            "ipv4": "https://www.speedtest.net/",
+            "ipv6": "https://www.speedtest.net/",
+        },
+        "fallback": False,
     },
     {
         "id": "speedtestnet",
         "name": "测速网",
-        "kind": "ookla",
-        "home": "https://www.speedtest.net/",
-        "ping": "https://www.speedtest.net/",
+        "protocol": "ookla",
+        "hosts": {
+            "ipv4": "https://www.speedtest.net/",
+            "ipv6": "https://www.speedtest.net/",
+        },
+        "fallback": False,
     },
     {
         "id": "neu",
         "name": "东北大学",
-        "kind": "librespeed",
-        "home": "https://speed.neu.edu.cn/",
-        "ping": "https://speed.neu.edu.cn/",
-        "download": "https://speed.neu.edu.cn/garbage.php?ckSize=20",
+        "protocol": "librespeed",
+        "hosts": {
+            "ipv4": "https://speed.neu.edu.cn/",
+            "ipv6": "https://speed.neu.edu.cn/",
+        },
+        "ping_paths": ["empty.php", "backend/empty.php", "getIP.php"],
+        "download_paths": [
+            "garbage.php?ckSize=20",
+            "backend/garbage.php?ckSize=20",
+        ],
+        "upload_paths": ["empty.php", "backend/empty.php"],
+        "fallback": True,
     },
     {
         "id": "nju",
         "name": "南京大学",
-        "kind": "librespeed",
-        "home": "https://test.nju.edu.cn/",
-        "ping": "https://test.nju.edu.cn/",
-        "download": "https://test.nju.edu.cn/garbage.php?ckSize=20",
+        "protocol": "librespeed",
+        "hosts": {
+            "ipv4": "https://test.nju.edu.cn/",
+            "ipv6": "https://test.nju.edu.cn/",
+        },
+        "ping_paths": ["empty.php", "backend/empty.php", "getIP.php"],
+        "download_paths": [
+            "garbage.php?ckSize=20",
+            "backend/garbage.php?ckSize=20",
+        ],
+        "upload_paths": ["empty.php", "backend/empty.php"],
+        "fallback": True,
     },
 ]
 
@@ -91,6 +142,10 @@ DEFAULTS: dict[str, Any] = {
     "duration": 5,
     "notify": True,
     "timeout": 10,
+    "ip_stack": "auto",
+    "use_proxy": False,
+    "fallback": True,
+    "measure_upload": True,
 }
 
 
@@ -100,13 +155,85 @@ def _text(value: Any) -> str:
     return str(getattr(value, "value", value))
 
 
+def _forced_connection(base: type, family: int | None) -> type:
+    """返回一个强制地址族的 http.client 连接类。
+
+    socket.create_connection 没有 family 参数，必须自己用 getaddrinfo 筛选
+    地址族并逐个尝试，否则 IPv6 模式会在连接阶段直接报错。
+    """
+
+    def _connect(address, timeout=None, source_address=None, **kwargs):
+        host, port = address
+        last_error: Optional[OSError] = None
+        # DNS 偶发失败时重试一次，避免整轮测速因一次解析抖动作废。
+        infos: list[Any] = []
+        for _ in range(2):
+            try:
+                infos = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+                break
+            except OSError as error:
+                last_error = error
+        for af, socktype, proto, _canon, sockaddr in infos:
+            sock = socket.socket(af, socktype, proto)
+            try:
+                if timeout is not None:
+                    sock.settimeout(timeout)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(sockaddr)
+                return sock
+            except OSError as error:
+                sock.close()
+                last_error = error
+        raise last_error or RuntimeError(f"无法连接 {host}:{port}")
+
+    class _Connection(base):  # type: ignore[misc, valid-type]
+        def __init__(self, host: str, port: int | None = None, *args: Any, **kwargs: Any) -> None:
+            # 新版 Python 的 HTTPSConnection 构造器不再接受 check_hostname，
+            # 证书主机名校验由 SSLContext.check_hostname 负责。
+            kwargs.pop("check_hostname", None)
+            super().__init__(host, port, *args, **kwargs)
+            if family is not None:
+                # 实例级覆盖，避免影响进程内其它连接。
+                self._create_connection = _connect  # type: ignore[attr-defined]
+
+    return _Connection
+
+
+class _FamilyHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, family: int | None = None) -> None:
+        super().__init__()
+        self._family = family
+
+    def http_open(self, req: urllib.request.Request):
+        return self.do_open(_forced_connection(http.client.HTTPConnection, self._family), req)
+
+
+class _FamilyHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, family: int | None = None, context: ssl.SSLContext | None = None) -> None:
+        super().__init__(context=context)
+        self._family = family
+        self._context = context or ssl.create_default_context()
+
+    def https_open(self, req: urllib.request.Request):
+        return self.do_open(
+            _forced_connection(http.client.HTTPSConnection, self._family),
+            req,
+            context=self._context,
+            check_hostname=self._context.check_hostname,
+        )
+
+
 class SpeedTestAll(_PluginBase):
     """全能测速主类。"""
 
     plugin_name = "全能测速"
-    plugin_desc = "科技大学/爱快官方/测速网/东北大学/南京大学五节点延迟与下载测速，支持立即运行与通知"
+    plugin_desc = (
+        "科技大学/爱快官方/测速网/东北大学/南京大学五节点延迟、下载与上传测速，"
+        "支持 IPv4/IPv6 双栈、立即运行与通知"
+    )
     plugin_icon = ICON_URL
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     plugin_author = "hmily"
     author_url = "https://github.com/hmily91/MoviePilot-Plugins"
     plugin_config_prefix = "speedtestall_"
@@ -117,6 +244,8 @@ class SpeedTestAll(_PluginBase):
         super().__init__()
         self._cfg: dict[str, Any] = dict(DEFAULTS)
         self._enabled = False
+        self._opener_cache: dict[str, Any] = {}
+        self._ookla_cache: dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -127,10 +256,13 @@ class SpeedTestAll(_PluginBase):
         merged.update(config or {})
         self._cfg = merged
         self._enabled = bool(merged.get("enabled"))
+        self._opener_cache.clear()
+        self._ookla_cache.clear()
         logger.info(
             f"【{self.plugin_name}】已加载：启用={self._enabled} "
             f"Cron={merged.get('cron')} 节点={len(merged.get('nodes') or [])} "
-            f"时长={merged.get('duration')}s 通知={merged.get('notify')}"
+            f"时长={merged.get('duration')}s 协议栈={merged.get('ip_stack')} "
+            f"上传={merged.get('measure_upload')} 通知={merged.get('notify')}"
         )
 
     def get_state(self) -> bool:
@@ -211,7 +343,8 @@ class SpeedTestAll(_PluginBase):
                 "content": [
                     row((12, [alert(
                         "内置 5 个节点：科技大学 / 爱快官方 / 测速网 / 东北大学 / 南京大学。"
-                        "逐节点测量延迟与下载速率，完成后推送汇总通知。"
+                        "逐节点测量延迟、下载与上传；支持 IPv4/IPv6 双栈。"
+                        "校园节点不可达时自动回落到 speedtest.net 近端服务器并在结果中标注。"
                     )])),
                     row(
                         (6, [field("enabled", "VSwitch", label="启用插件")]),
@@ -222,20 +355,40 @@ class SpeedTestAll(_PluginBase):
                                    placeholder="0 8 * * *",
                                    **{"persistent-hint": True,
                                       "hint": "5 段：分 时 日 月 周，默认每天 08:00"})]),
-                        (6, [field("duration", "VTextField", label="单节点下载采样秒数",
+                        (6, [field("duration", "VTextField", label="单节点采样秒数",
                                    placeholder="5",
                                    **{"persistent-hint": True,
-                                      "hint": "1-30 秒，越大越接近真实带宽，但耗时更长"})]),
+                                      "hint": "1-30 秒，下载和上传分别采样该时长"})]),
+                    ),
+                    row(
+                        (6, [field("ip_stack", "VSelect", label="IP 协议栈",
+                                   items=[
+                                       {"title": "自动（v4 优先，失败回落 v6）", "value": "auto"},
+                                       {"title": "仅 IPv4", "value": "ipv4"},
+                                       {"title": "仅 IPv6", "value": "ipv6"},
+                                   ],
+                                   **{"item-title": "title", "item-value": "value",
+                                      "persistent-hint": True,
+                                      "hint": "科技大学提供 test6 专用 IPv6 节点"})]),
+                        (6, [field("timeout", "VTextField", label="单请求超时秒数",
+                                   placeholder="10",
+                                   **{"persistent-hint": True,
+                                      "hint": "3-60 秒，节点不可达时按该秒数跳过"})]),
                     ),
                     row((12, [field("nodes", "VSelect", label="参与测速的节点（多选）",
                                     items=self._node_options(), multiple=True, chips=True,
                                     **{"closable-chips": True, "item-title": "title",
                                        "item-value": "value", "persistent-hint": True,
                                        "hint": "至少保留一个节点；留空时按全选处理"})])),
-                    row((12, [field("timeout", "VTextField", label="单请求超时秒数",
-                                    placeholder="10",
-                                    **{"persistent-hint": True,
-                                       "hint": "3-60 秒，节点不可达时按该秒数跳过"})])),
+                    row(
+                        (4, [field("measure_upload", "VSwitch", label="测上传速率")]),
+                        (4, [field("fallback", "VSwitch", label="节点不可达时自动回落")]),
+                        (4, [field("use_proxy", "VSwitch", label="使用系统代理")]),
+                    ),
+                    row((12, [alert(
+                        "「使用系统代理」默认关闭：本机代理会转发测速流量并可能导致 403 或测速失真；"
+                        "仅当宿主机必须经代理出网时才开启。", "warning"
+                    )])),
                     row((12, [{
                         "component": "VBtn",
                         "props": {
@@ -261,7 +414,7 @@ class SpeedTestAll(_PluginBase):
                 "path": "/run",
                 "endpoint": self.api_run,
                 "methods": ["POST"],
-                "summary": "立即运行一次测速并推送通知",
+                "summary": "立即运行一次测速（延迟/下载/上传）并推送通知",
                 # V3 动态路由只把字符串 "bear" 当作登录 token 鉴权；
                 # 其它值（含布尔 True）都会落到 apikey 鉴权，前端调用 401。
                 "auth": "bear",
@@ -269,58 +422,259 @@ class SpeedTestAll(_PluginBase):
         ]
 
     # ------------------------------------------------------------------
-    # 测速实现
+    # HTTP 传输层
     # ------------------------------------------------------------------
 
     def _log(self, message: str) -> None:
         logger.info(f"【{self.plugin_name}】{message}")
 
-    def _request(self, url: str, timeout: int):
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 (MoviePilot SpeedTestAll)"},
-        )
-        return urllib.request.urlopen(req, timeout=timeout)
+    def _opener(self, stack: str):
+        if stack not in self._opener_cache:
+            family = {
+                "ipv4": socket.AF_INET,
+                "ipv6": socket.AF_INET6,
+            }.get(stack)
+            proxies = None if self._cfg.get("use_proxy") else {}
+            handlers: list[Any] = [
+                urllib.request.ProxyHandler(proxies),
+                _FamilyHTTPHandler(family),
+                _FamilyHTTPSHandler(family),
+            ]
+            self._opener_cache[stack] = urllib.request.build_opener(*handlers)
+        return self._opener_cache[stack]
 
-    def _measure_ping(self, url: str, timeout: int) -> float:
-        started = time.monotonic()
-        with self._request(url, timeout) as response:
-            response.read(1)
-        return round((time.monotonic() - started) * 1000, 1)
+    def _request(
+        self,
+        url: str,
+        stack: str = "auto",
+        timeout: int = 10,
+        data: Optional[bytes] = None,
+        method: Optional[str] = None,
+        headers: Optional[dict[str, str]] = None,
+    ):
+        final_headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
+        final_headers.update(headers or {})
+        req = urllib.request.Request(url, data=data, headers=final_headers, method=method)
+        return self._opener(stack).open(req, timeout=timeout)
 
-    def _resolve_download_url(self, node: dict[str, Any], timeout: int) -> str:
-        if node.get("kind") != "ookla":
-            return node["download"]
-        api = (
-            "https://www.speedtest.net/api/js/servers"
-            "?engine=js&https_functional=true&limit=1"
-        )
-        with self._request(api, timeout) as response:
+    def _stacks(self) -> list[str]:
+        selected = _text(self._cfg.get("ip_stack")) or "auto"
+        if selected == "ipv6":
+            return ["ipv6"]
+        if selected == "ipv4":
+            return ["ipv4"]
+        # auto：v4 优先，v6 兜底；两个栈都试过后才判定节点不可达。
+        return ["auto", "ipv6"]
+
+    @staticmethod
+    def _is_html(body: bytes) -> bool:
+        head = body[:256].lstrip().lower()
+        return head.startswith((b"<!doctype", b"<html", b"<head")) or b"not a bot" in head
+
+    def _public_ip(self, stack: str, timeout: int) -> str:
+        try:
+            with self._request(
+                "https://api64.ipify.org?format=json", stack=stack, timeout=min(timeout, 6)
+            ) as response:
+                return str(json.loads(response.read(2048).decode("utf-8", "ignore")).get("ip", ""))
+        except Exception:
+            return ""
+
+    # ------------------------------------------------------------------
+    # 协议实现
+    # ------------------------------------------------------------------
+
+    def _ookla_base(self, stack: str, timeout: int) -> str:
+        """取一台**当前可用**的 speedtest.net 近端服务器基址。
+
+        服务器列表里靠前的节点经常临时不可达，只取第一台会让整轮测速失败；
+        这里用 latency.txt 做快速探活，命中后缓存给同轮其它节点复用。
+        """
+        cached = self._ookla_cache.get(stack)
+        if cached:
+            return cached
+        with self._request(
+            OOKLA_SERVERS_API,
+            stack=stack,
+            timeout=timeout,
+            headers={"Referer": "https://www.speedtest.net/"},
+        ) as response:
             servers = json.loads(response.read().decode("utf-8", "ignore"))
-        if not servers or not servers[0].get("url"):
+        if not servers:
             raise RuntimeError("未获取到 speedtest.net 服务器地址")
-        base = servers[0]["url"].rstrip("/")
-        if base.endswith("upload.php"):
-            base = base[: -len("upload.php")]
-        return f"{base}download.php?nocache={int(time.time())}"
+        bases: list[str] = []
+        for server in servers:
+            url = str(server.get("url") or "").rstrip("/")
+            if not url:
+                continue
+            if url.endswith("upload.php"):
+                url = url[: -len("upload.php")]
+            if url not in bases:
+                bases.append(url)
+        last_error: Optional[Exception] = None
+        for base in bases[:10]:
+            try:
+                with self._request(
+                    f"{base}latency.txt?x={int(time.time() * 1000)}",
+                    stack=stack,
+                    timeout=min(timeout, 6),
+                ) as response:
+                    response.read(64)
+                self._ookla_cache[stack] = base
+                return base
+            except Exception as error:
+                last_error = error
+        raise RuntimeError(f"没有可用的 speedtest.net 服务器：{last_error}")
 
-    def _measure_download(self, url: str, duration: int, timeout: int) -> float:
-        started = time.monotonic()
-        total = 0
-        with self._request(url, timeout) as response:
-            while time.monotonic() - started < duration:
-                chunk = response.read(65536)
-                if not chunk:
+    def _endpoints(self, node: dict[str, Any], stack: str, timeout: int):
+        """构造当前节点的 ping / download / upload URL 候选列表。"""
+        host = str(node["hosts"].get(stack) or node["hosts"]["ipv4"]).rstrip("/") + "/"
+        if node["protocol"] == "ookla":
+            base = self._ookla_base(stack, timeout)
+            nonce = int(time.time() * 1000)
+            ping = [f"{base}latency.txt?x={nonce}"]
+            dl = [f"{base}download?nocache={nonce}&size=2000000"]
+            ul = [f"{base}upload.php?nocache={nonce}"]
+            return host, ping, dl, ul
+        ping = [host + p for p in node.get("ping_paths", ["empty.php"])]
+        dl = [host + p for p in node.get("download_paths", ["garbage.php?ckSize=20"])]
+        ul = [host + p for p in node.get("upload_paths", ["empty.php"])]
+        return host, ping, dl, ul
+
+    def _measure_ping(self, urls: list[str], stack: str, timeout: int) -> float:
+        last: Optional[Exception] = None
+        for url in urls:
+            try:
+                started = time.monotonic()
+                with self._request(url, stack=stack, timeout=timeout) as response:
+                    response.read(64)
+                return round((time.monotonic() - started) * 1000, 1)
+            except Exception as error:  # 换下一个候选路径
+                last = error
+        raise RuntimeError(f"延迟探测失败：{last}")
+
+    def _measure_download(
+        self, urls: list[str], stack: str, duration: int, timeout: int
+    ) -> float:
+        # Ookla 服务端要现生成随机负载，超时下限放宽以免首包就被判超时。
+        download_timeout = max(timeout, 15)
+        last: Optional[Exception] = None
+        for url in urls:
+            started = time.monotonic()
+            total = 0
+            try:
+                with self._request(url, stack=stack, timeout=download_timeout) as response:
+                    first = response.read(65536)
+                    if self._is_html(first):
+                        raise RuntimeError("节点返回了挑战页而非测速数据")
+                    total += len(first)
+                    while time.monotonic() - started < duration:
+                        chunk = response.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                elapsed = max(time.monotonic() - started, 0.001)
+                if total <= 0:
+                    raise RuntimeError("下载字节数为 0")
+                return round(total * 8 / elapsed / 1_000_000, 2)
+            except Exception as error:
+                last = error
+                if time.monotonic() - started >= duration:
                     break
-                total += len(chunk)
-        elapsed = max(time.monotonic() - started, 0.001)
-        return round(total * 8 / elapsed / 1_000_000, 2)
+        raise RuntimeError(f"下载测速失败：{last}")
+
+    def _measure_upload(
+        self, urls: list[str], stack: str, duration: int, timeout: int
+    ) -> float:
+        # 复用同一块 payload，避免每轮随机填充抢占测速 CPU。
+        # Ookla 的 upload.php 对单次请求体较敏感：64 KB 是兼容性与精度都较好的折中。
+        payload = os.urandom(64 * 1024)
+        # 单次 POST 建连开销较大，上传超时下限放宽到 15 秒。
+        upload_timeout = max(timeout, 15)
+        last: Optional[Exception] = None
+        for url in urls:
+            started = time.monotonic()
+            total = 0
+            try:
+                while time.monotonic() - started < duration:
+                    with self._request(
+                        url,
+                        stack=stack,
+                        timeout=upload_timeout,
+                        data=payload,
+                        method="POST",
+                        headers={"Content-Type": "application/octet-stream"},
+                    ) as response:
+                        body = response.read(256)
+                    if self._is_html(body):
+                        raise RuntimeError("节点返回了挑战页而非上传端点")
+                    total += len(payload)
+                elapsed = max(time.monotonic() - started, 0.001)
+                if total <= 0:
+                    raise RuntimeError("上传字节数为 0")
+                return round(total * 8 / elapsed / 1_000_000, 2)
+            except Exception as error:
+                last = error
+                if time.monotonic() - started >= duration:
+                    break
+        raise RuntimeError(f"上传测速失败：{last}")
+
+    def _measure_node(
+        self,
+        node: dict[str, Any],
+        stack: str,
+        duration: int,
+        timeout: int,
+        measure_upload: bool,
+    ) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "id": node["id"],
+            "name": node["name"],
+            "ping_ms": None,
+            "download_mbps": None,
+            "upload_mbps": None,
+            "ip_stack": stack,
+            "via": node["name"],
+            "error": "",
+        }
+        # Ookla 近端服务器可能中途失效：失败一次后清缓存换下一台重试。
+        attempts = 2 if node["protocol"] == "ookla" else 1
+        for attempt in range(attempts):
+            try:
+                _, ping_urls, dl_urls, ul_urls = self._endpoints(node, stack, timeout)
+                item["ping_ms"] = self._measure_ping(ping_urls, stack, timeout)
+                item["download_mbps"] = self._measure_download(
+                    dl_urls, stack, duration, timeout
+                )
+                if measure_upload:
+                    item["upload_mbps"] = self._measure_upload(
+                        ul_urls, stack, duration, timeout
+                    )
+                return item
+            except Exception:
+                if attempt + 1 < attempts:
+                    self._ookla_cache.pop(stack, None)
+                else:
+                    raise
+        return item
+
+    # ------------------------------------------------------------------
+    # 主流程
+    # ------------------------------------------------------------------
 
     def run_once(self, kwargs: Any = None) -> dict[str, Any]:
         """执行一次完整测速；Cron 与配置页按钮共用同一入口。"""
-        duration = max(1, min(30, int(self._cfg.get("duration") or 5)))
-        timeout = max(3, min(60, int(self._cfg.get("timeout") or 10)))
+        try:
+            duration = max(1, min(30, int(self._cfg.get("duration") or 5)))
+            timeout = max(3, min(60, int(self._cfg.get("timeout") or 10)))
+        except (TypeError, ValueError):
+            duration, timeout = 5, 10
         selected = set(self._cfg.get("nodes") or [])
+        measure_upload = bool(self._cfg.get("measure_upload", True))
+        allow_fallback = bool(self._cfg.get("fallback", True))
+        stacks = self._stacks()
+        primary_stack = stacks[0]
+        public_ip = self._public_ip(primary_stack, timeout)
         results: list[dict[str, Any]] = []
 
         for node in NODES:
@@ -331,26 +685,54 @@ class SpeedTestAll(_PluginBase):
                 "name": node["name"],
                 "ping_ms": None,
                 "download_mbps": None,
+                "upload_mbps": None,
+                "ip_stack": primary_stack,
+                "via": node["name"],
                 "error": "",
             }
-            try:
-                item["ping_ms"] = self._measure_ping(node["ping"], timeout)
-            except Exception as error:  # 单节点失败不影响其余节点
-                item["error"] = f"延迟测量失败：{error}"
-            try:
-                url = self._resolve_download_url(node, timeout)
-                item["download_mbps"] = self._measure_download(url, duration, timeout)
-            except Exception as error:
-                item["error"] = (item["error"] + "；" if item["error"] else "") + f"下载测速失败：{error}"
+            origin_error = ""
+            fallback_error = ""
+            for stack in stacks:
+                try:
+                    item = self._measure_node(node, stack, duration, timeout, measure_upload)
+                    break
+                except Exception as error:
+                    if not origin_error:
+                        origin_error = f"{type(error).__name__}: {error}"
+            # 自身端点全挂时回落到 speedtest.net 近端服务器，避免整行失败。
+            if item["download_mbps"] is None and allow_fallback and node.get("fallback"):
+                fallback_node = {
+                    "id": node["id"],
+                    "name": node["name"],
+                    "protocol": "ookla",
+                    "hosts": node["hosts"],
+                }
+                for stack in stacks:
+                    try:
+                        item = self._measure_node(
+                            fallback_node, stack, duration, timeout, measure_upload
+                        )
+                        item["via"] = "speedtest.net 近端服务器（节点回落）"
+                        item["error"] = f"原节点不可达：{origin_error}" if origin_error else ""
+                        break
+                    except Exception as error:
+                        if not fallback_error:
+                            fallback_error = f"{type(error).__name__}: {error}"
+            if item["download_mbps"] is None:
+                item["error"] = origin_error or fallback_error or "未知错误"
             results.append(item)
             self._log(
                 f"{node['name']}：延迟={item['ping_ms']}ms "
-                f"下载={item['download_mbps']}Mbps 错误={item['error'] or '无'}"
+                f"下载={item['download_mbps']}Mbps 上传={item['upload_mbps']}Mbps "
+                f"栈={item['ip_stack']} 通道={item['via']} 错误={item['error'] or '无'}"
             )
 
         report = {
             "time": time.strftime("%Y-%m-%d %H:%M:%S"),
             "duration": duration,
+            "ip_stack": primary_stack,
+            "public_ip": public_ip,
+            "measure_upload": measure_upload,
             "results": results,
         }
         try:
@@ -358,13 +740,21 @@ class SpeedTestAll(_PluginBase):
         except Exception as error:
             self._log(f"保存测速报告失败：{error}")
 
-        lines = [f"测速时间：{report['time']}（每节点采样 {duration} 秒）"]
+        lines = [
+            f"测速时间：{report['time']}（每节点采样 {duration} 秒，"
+            f"协议栈 {primary_stack}{'，出口 IP ' + public_ip if public_ip else ''}）"
+        ]
         for item in results:
             lines.append(
-                f"- {item['name']}：延迟 {item['ping_ms'] if item['ping_ms'] is not None else '—'} ms，"
-                f"下载 {item['download_mbps'] if item['download_mbps'] is not None else '—'} Mbps"
-                + (f"（{item['error']}）" if item["error"] else "")
+                f"- {item['name']}：延迟 "
+                f"{item['ping_ms'] if item['ping_ms'] is not None else '—'} ms，"
+                f"下载 {item['download_mbps'] if item['download_mbps'] is not None else '—'} Mbps，"
+                f"上传 {item['upload_mbps'] if item['upload_mbps'] is not None else '—'} Mbps"
             )
+            if item["via"] != item["name"]:
+                lines.append(f"  通道：{item['via']}")
+            if item["error"]:
+                lines.append(f"  错误：{item['error']}")
         text = "\n".join(lines)
 
         if self._cfg.get("notify", True):

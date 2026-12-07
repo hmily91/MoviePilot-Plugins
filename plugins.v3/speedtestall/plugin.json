@@ -1,8 +1,8 @@
 {
   "id": "SpeedTestAll",
   "name": "全能测速",
-  "description": "接入科技大学、爱快官方、测速网、东北大学、南京大学五个测速节点，测量延迟与下载速率，支持定时执行、立即运行一次与结果通知。",
-  "version": "1.0.0",
+  "description": "接入科技大学、爱快官方、测速网、东北大学、南京大学五个测速节点，测量延迟、下载与上传速率，支持 IPv4/IPv6 双栈、定时执行、立即运行一次与结果通知。",
+  "version": "1.1.0",
   "icon": "https://raw.githubusercontent.com/hmily91/MoviePilot-Plugins/main/icons/speedtestall.png",
   "author": "hmily",
   "author_url": "https://github.com/hmily91/MoviePilot-Plugins",
@@ -12,7 +12,8 @@
   "v3": true,
   "has_page": false,
   "history": {
-    "v1.0.0": "首次发布：五节点（科技大学/爱快官方/测速网/东北大学/南京大学）延迟与下载测速、Cron 定时、配置页「立即运行一次」按钮、结果通知与历史报告持久化。"
+    "v1.0.0": "首次发布：五节点（科技大学/爱快官方/测速网/东北大学/南京大学）延迟与下载测速、Cron 定时、配置页「立即运行一次」按钮、结果通知与历史报告持久化。",
+    "v1.1.0": "修复大面积测速失败：修正 LibreSpeed backend 与 Ookla 下载端点、绕过本机代理干扰；新增上传测速、IPv4/IPv6 双栈（科技大学 test6 节点）、节点不可达自动回落，配置新增协议栈/上传/代理/回落开关。"
   },
   "config": {
     "enabled": false,
@@ -20,7 +21,11 @@
     "nodes": ["ustc", "ikuai", "speedtestnet", "neu", "nju"],
     "duration": 5,
     "notify": true,
-    "timeout": 10
+    "timeout": 10,
+    "ip_stack": "auto",
+    "use_proxy": false,
+    "fallback": true,
+    "measure_upload": true
   },
   "schema": {
     "type": "object",
@@ -49,8 +54,8 @@
       },
       "duration": {
         "type": "integer",
-        "title": "单节点下载采样秒数",
-        "description": "1-30 秒，越大越接近真实带宽",
+        "title": "单节点采样秒数",
+        "description": "1-30 秒，下载和上传分别采样该时长",
         "minimum": 1,
         "maximum": 30,
         "default": 5
@@ -68,6 +73,31 @@
         "minimum": 3,
         "maximum": 60,
         "default": 10
+      },
+      "ip_stack": {
+        "type": "string",
+        "title": "IP 协议栈",
+        "description": "auto=IPv4 优先失败回落 IPv6；ipv4=仅 IPv4；ipv6=仅 IPv6（科技大学走 test6 专用节点）",
+        "enum": ["auto", "ipv4", "ipv6"],
+        "default": "auto"
+      },
+      "measure_upload": {
+        "type": "boolean",
+        "title": "测上传速率",
+        "description": "上传与下载分别按采样秒数独立计时",
+        "default": true
+      },
+      "fallback": {
+        "type": "boolean",
+        "title": "节点不可达时自动回落",
+        "description": "校园节点自身端点不可用时改用 speedtest.net 近端服务器，并在结果中标注",
+        "default": true
+      },
+      "use_proxy": {
+        "type": "boolean",
+        "title": "使用系统代理",
+        "description": "默认关闭：本机代理会转发测速流量并可能导致 403 或测速失真",
+        "default": false
       }
     },
     "required": ["enabled"]
