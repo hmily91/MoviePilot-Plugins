@@ -1,24 +1,25 @@
 {
   "id": "SpeedTestAll",
   "name": "全能测速",
-  "description": "接入科技大学、爱快官方、测速网、东北大学、南京大学五个测速节点，测量延迟、下载与上传速率，支持 IPv4/IPv6 双栈、定时执行、立即运行一次与结果通知。",
-  "version": "1.1.0",
+  "description": "接入科技大学、爱快官方、测速网、东北大学、南京大学五个节点及 Cloudflare 出口，测量延迟、下载与上传速率；支持 IPv4/IPv6 双栈、限速/不可达自动回落、定时执行与结果通知。",
+  "version": "1.2.0",
   "icon": "https://raw.githubusercontent.com/hmily91/MoviePilot-Plugins/main/icons/speedtestall.png",
   "author": "hmily",
   "author_url": "https://github.com/hmily91/MoviePilot-Plugins",
   "level": 1,
-  "labels": "工具,测速,网络,通知",
+  "labels": "工具,测速,网络,IPv6,通知",
   "system_version": ">=3.0.0",
   "v3": true,
   "has_page": false,
   "history": {
     "v1.0.0": "首次发布：五节点（科技大学/爱快官方/测速网/东北大学/南京大学）延迟与下载测速、Cron 定时、配置页「立即运行一次」按钮、结果通知与历史报告持久化。",
-    "v1.1.0": "修复大面积测速失败：修正 LibreSpeed backend 与 Ookla 下载端点、绕过本机代理干扰；新增上传测速、IPv4/IPv6 双栈（科技大学 test6 节点）、节点不可达自动回落，配置新增协议栈/上传/代理/回落开关。"
+    "v1.1.0": "修复大面积测速失败：修正 LibreSpeed backend 与 Ookla 下载端点、绕过本机代理干扰；新增上传测速、IPv4/IPv6 双栈（科技大学 test6 节点）、节点不可达自动回落，配置新增协议栈/上传/代理/回落开关。",
+    "v1.2.0": "新增 Cloudflare 出口测速节点；校园节点不可达优先回落 Cloudflare；Ookla 近端服务器被限速到 <1 Mbps 时自动改用 Cloudflare 重测并在 via 字段标注真实通道。"
   },
   "config": {
     "enabled": false,
     "cron": "0 8 * * *",
-    "nodes": ["ustc", "ikuai", "speedtestnet", "neu", "nju"],
+    "nodes": ["ustc", "ikuai", "speedtestnet", "neu", "nju", "cloudflare"],
     "duration": 5,
     "notify": true,
     "timeout": 10,
@@ -45,12 +46,12 @@
       "nodes": {
         "type": "array",
         "title": "参与测速的节点",
-        "description": "可选值：ustc 科技大学 / ikuai 爱快官方 / speedtestnet 测速网 / neu 东北大学 / nju 南京大学",
+        "description": "可选值：ustc 科技大学 / ikuai 爱快官方 / speedtestnet 测速网 / neu 东北大学 / nju 南京大学 / cloudflare Cloudflare 出口",
         "items": {
           "type": "string",
-          "enum": ["ustc", "ikuai", "speedtestnet", "neu", "nju"]
+          "enum": ["ustc", "ikuai", "speedtestnet", "neu", "nju", "cloudflare"]
         },
-        "default": ["ustc", "ikuai", "speedtestnet", "neu", "nju"]
+        "default": ["ustc", "ikuai", "speedtestnet", "neu", "nju", "cloudflare"]
       },
       "duration": {
         "type": "integer",
@@ -77,7 +78,7 @@
       "ip_stack": {
         "type": "string",
         "title": "IP 协议栈",
-        "description": "auto=IPv4 优先失败回落 IPv6；ipv4=仅 IPv4；ipv6=仅 IPv6（科技大学走 test6 专用节点）",
+        "description": "auto=IPv4 优先失败回落 IPv6；ipv4=仅 IPv4；ipv6=仅 IPv6（科技大学走 test6 专用节点，Cloudflare 原生支持 IPv6）",
         "enum": ["auto", "ipv4", "ipv6"],
         "default": "auto"
       },
@@ -90,7 +91,7 @@
       "fallback": {
         "type": "boolean",
         "title": "节点不可达时自动回落",
-        "description": "校园节点自身端点不可用时改用 speedtest.net 近端服务器，并在结果中标注",
+        "description": "校园节点不可达优先回落 Cloudflare；Ookla 服务器限速时改用 Cloudflare 重测",
         "default": true
       },
       "use_proxy": {

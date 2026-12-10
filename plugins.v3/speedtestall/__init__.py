@@ -55,6 +55,14 @@ OOKLA_SERVERS_API = (
     "?engine=js&https_functional=true&limit=10"
 )
 
+# Cloudflare 的公开测速端点：不需要 API Key，原生支持 IPv6，且不受
+# speedtest.net 近端服务器限速影响。作为可靠回落通道和独立可选节点。
+CLOUDFLARE_BASE = "https://speed.cloudflare.com/"
+CLOUDFLARE_DOWNLOAD_BYTES = 10_000_000
+# Ookla 公共服务器在国内某些线路会被压到 0.3~0.6 Mbps，低于该阈值时
+# 视为不可用，改用 Cloudflare 通道重新测。
+SLOW_MBPS_THRESHOLD = 1.0
+
 # ---------------------------------------------------------------------------
 # 内置节点。
 #   hosts     : IPv4 / IPv6 两个入口；科技大学有专用 IPv6 域名 test6。
@@ -132,6 +140,16 @@ NODES: list[dict[str, Any]] = [
         ],
         "upload_paths": ["empty.php", "backend/empty.php"],
         "fallback": True,
+    },
+    {
+        "id": "cloudflare",
+        "name": "Cloudflare 出口",
+        "protocol": "cloudflare",
+        "hosts": {
+            "ipv4": CLOUDFLARE_BASE,
+            "ipv6": CLOUDFLARE_BASE,
+        },
+        "fallback": False,
     },
 ]
 
@@ -229,11 +247,11 @@ class SpeedTestAll(_PluginBase):
 
     plugin_name = "全能测速"
     plugin_desc = (
-        "科技大学/爱快官方/测速网/东北大学/南京大学五节点延迟、下载与上传测速，"
-        "支持 IPv4/IPv6 双栈、立即运行与通知"
+        "科技大学/爱快官方/测速网/东北大学/南京大学五节点 + Cloudflare 出口测速，"
+        "含延迟、下载与上传，支持 IPv4/IPv6 双栈与不可达自动回落"
     )
     plugin_icon = ICON_URL
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     plugin_author = "hmily"
     author_url = "https://github.com/hmily91/MoviePilot-Plugins"
     plugin_config_prefix = "speedtestall_"
@@ -342,9 +360,9 @@ class SpeedTestAll(_PluginBase):
                 "component": "VForm",
                 "content": [
                     row((12, [alert(
-                        "内置 5 个节点：科技大学 / 爱快官方 / 测速网 / 东北大学 / 南京大学。"
-                        "逐节点测量延迟、下载与上传；支持 IPv4/IPv6 双栈。"
-                        "校园节点不可达时自动回落到 speedtest.net 近端服务器并在结果中标注。"
+                        "内置 5 个指定节点 + Cloudflare 出口节点，测量延迟、下载与上传，支持 IPv4/IPv6 双栈。"
+                        "校园节点不可达时回落 Cloudflare；speedtest.net 近端服务器被限速到 <1 Mbps 时"
+                        "自动改用 Cloudflare 重测，结果中 via 字段会标明真实通道。"
                     )])),
                     row(
                         (6, [field("enabled", "VSwitch", label="启用插件")]),
@@ -472,13 +490,21 @@ class SpeedTestAll(_PluginBase):
         return head.startswith((b"<!doctype", b"<html", b"<head")) or b"not a bot" in head
 
     def _public_ip(self, stack: str, timeout: int) -> str:
-        try:
-            with self._request(
-                "https://api64.ipify.org?format=json", stack=stack, timeout=min(timeout, 6)
-            ) as response:
-                return str(json.loads(response.read(2048).decode("utf-8", "ignore")).get("ip", ""))
-        except Exception:
-            return ""
+        # ipify 偶发不可达，改用 Cloudflare trace 兜底（同时给出出口 colo）。
+        for url in ("https://api64.ipify.org?format=json", CLOUDFLARE_BASE + "cdn-cgi/trace"):
+            try:
+                with self._request(url, stack=stack, timeout=min(timeout, 6)) as response:
+                    body = response.read(4096).decode("utf-8", "ignore")
+                if "ipify" in url:
+                    return str(json.loads(body).get("ip", ""))
+                fields = dict(
+                    line.split("=", 1) for line in body.splitlines() if "=" in line
+                )
+                colo = fields.get("colo", "")
+                return f"{fields.get('ip', '')} ({colo})" if colo else fields.get("ip", "")
+            except Exception:
+                continue
+        return ""
 
     # ------------------------------------------------------------------
     # 协议实现
@@ -526,9 +552,25 @@ class SpeedTestAll(_PluginBase):
                 last_error = error
         raise RuntimeError(f"没有可用的 speedtest.net 服务器：{last_error}")
 
+    @staticmethod
+    def _probe_node(protocol: str, name: str = "Cloudflare 出口") -> dict[str, Any]:
+        """构造一次回落测速用的临时节点定义。"""
+        base = CLOUDFLARE_BASE if protocol == "cloudflare" else "https://www.speedtest.net/"
+        return {
+            "id": "cloudflare" if protocol == "cloudflare" else "speedtestnet",
+            "name": name,
+            "protocol": protocol,
+            "hosts": {"ipv4": base, "ipv6": base},
+        }
+
     def _endpoints(self, node: dict[str, Any], stack: str, timeout: int):
         """构造当前节点的 ping / download / upload URL 候选列表。"""
         host = str(node["hosts"].get(stack) or node["hosts"]["ipv4"]).rstrip("/") + "/"
+        if node["protocol"] == "cloudflare":
+            ping = [f"{host}__down?bytes=0"]
+            dl = [f"{host}__down?bytes={CLOUDFLARE_DOWNLOAD_BYTES}"]
+            ul = [f"{host}__up"]
+            return host, ping, dl, ul
         if node["protocol"] == "ookla":
             base = self._ookla_base(stack, timeout)
             nonce = int(time.time() * 1000)
@@ -587,8 +629,11 @@ class SpeedTestAll(_PluginBase):
         self, urls: list[str], stack: str, duration: int, timeout: int
     ) -> float:
         # 复用同一块 payload，避免每轮随机填充抢占测速 CPU。
-        # Ookla 的 upload.php 对单次请求体较敏感：64 KB 是兼容性与精度都较好的折中。
-        payload = os.urandom(64 * 1024)
+        # Ookla 的 upload.php 用 64 KB；Cloudflare __up 连接开销大，用 512 KB。
+        payload_size = (
+            512 * 1024 if any("cloudflare.com" in url for url in urls) else 64 * 1024
+        )
+        payload = os.urandom(payload_size)
         # 单次 POST 建连开销较大，上传超时下限放宽到 15 秒。
         upload_timeout = max(timeout, 15)
         last: Optional[Exception] = None
@@ -692,6 +737,25 @@ class SpeedTestAll(_PluginBase):
             }
             origin_error = ""
             fallback_error = ""
+
+            def _try_channel(protocol: str, label: str, note: str):
+                nonlocal fallback_error
+                probe = self._probe_node(protocol, node["name"])
+                for stack in stacks:
+                    try:
+                        measured = self._measure_node(
+                            probe, stack, duration, timeout, measure_upload
+                        )
+                        measured["id"] = node["id"]
+                        measured["name"] = node["name"]
+                        measured["via"] = label
+                        measured["error"] = note
+                        return measured
+                    except Exception as error:
+                        if not fallback_error:
+                            fallback_error = f"{type(error).__name__}: {error}"
+                return None
+
             for stack in stacks:
                 try:
                     item = self._measure_node(node, stack, duration, timeout, measure_upload)
@@ -699,25 +763,38 @@ class SpeedTestAll(_PluginBase):
                 except Exception as error:
                     if not origin_error:
                         origin_error = f"{type(error).__name__}: {error}"
-            # 自身端点全挂时回落到 speedtest.net 近端服务器，避免整行失败。
-            if item["download_mbps"] is None and allow_fallback and node.get("fallback"):
-                fallback_node = {
-                    "id": node["id"],
-                    "name": node["name"],
-                    "protocol": "ookla",
-                    "hosts": node["hosts"],
-                }
-                for stack in stacks:
-                    try:
-                        item = self._measure_node(
-                            fallback_node, stack, duration, timeout, measure_upload
-                        )
-                        item["via"] = "speedtest.net 近端服务器（节点回落）"
-                        item["error"] = f"原节点不可达：{origin_error}" if origin_error else ""
-                        break
-                    except Exception as error:
-                        if not fallback_error:
-                            fallback_error = f"{type(error).__name__}: {error}"
+
+            # 自身端点全挂：先走 Cloudflare（通常可达且不限速），再走 Ookla。
+            if item["download_mbps"] is None and allow_fallback:
+                note = f"原节点不可达：{origin_error}" if origin_error else ""
+                if node["protocol"] != "cloudflare":
+                    replaced = _try_channel("cloudflare", "Cloudflare 出口（节点回落）", note)
+                    if replaced:
+                        item = replaced
+                if item["download_mbps"] is None and node.get("fallback") and node["protocol"] != "ookla":
+                    replaced = _try_channel(
+                        "ookla", "speedtest.net 近端服务器（节点回落）", note
+                    )
+                    if replaced:
+                        item = replaced
+
+            # Ookla 公共服务器在很多国内线路会被压到 <1 Mbps，此时改用 Cloudflare
+            # 重测并取更可信的结果，避免「测速成功但数值完全不可用」。
+            if (
+                allow_fallback
+                and node["protocol"] == "ookla"
+                and item["download_mbps"] is not None
+                and item["download_mbps"] < SLOW_MBPS_THRESHOLD
+            ):
+                slow = item["download_mbps"]
+                replaced = _try_channel(
+                    "cloudflare",
+                    "Cloudflare 出口（替代限速服务器）",
+                    f"原 Ookla 服务器仅 {slow} Mbps，已改用 Cloudflare 重测",
+                )
+                if replaced and (replaced["download_mbps"] or 0) > slow:
+                    item = replaced
+
             if item["download_mbps"] is None:
                 item["error"] = origin_error or fallback_error or "未知错误"
             results.append(item)
