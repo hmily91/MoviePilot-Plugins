@@ -233,6 +233,8 @@ DATE_KEYS: Tuple[str, ...] = (
     # 下划线风格：TMDB 与部分开放平台使用
     "release_date", "first_air_date", "online_date", "show_date", "air_date",
     "published", "published_at", "publishedAt", "publish_at", "created_at",
+    # 1.3.1 平台权威上线日期：爱奇艺 period / 腾讯 publish_date / 优酷 startDate
+    "period", "publish_date", "startDate", "onlineAt", "online_at",
 )
 
 # 常见年份字段
@@ -541,7 +543,8 @@ def strip_jsonp(text: str) -> str:
     if not text:
         return ""
     stripped = text.strip()
-    match = re.match(r"^[A-Za-z_$][\w$]*\s*=\s*(\{.*\}|\[.*\])\s*;?\s*$", stripped, re.S)
+    # 1.3.1 兼容 window.__INITIAL_DATA__={...} 这类带点号/双下划线的赋值包装
+    match = re.match(r"^[A-Za-z_$][\w$.]*\s*=\s*(\{.*\}|\[.*\])\s*;?\s*$", stripped, re.S)
     if match:
         return match.group(1)
     match = re.match(r"^[A-Za-z_$][\w$]*\s*\(\s*(\{.*\}|\[.*\])\s*\)\s*;?\s*$", stripped, re.S)
@@ -550,18 +553,83 @@ def strip_jsonp(text: str) -> str:
     return stripped
 
 
+def clean_js_undefined(raw: str) -> str:
+    """把 JS 字面量 undefined 清洗成 null（优酷 __INITIAL_DATA__ 必需）。
+
+    优酷 SSR 内嵌 JSON 里混有 `"k":undefined`、`[undefined]` 等非法 JSON 片段，
+    直接 json.loads 会失败，这是此前优酷源恒为 0 候选的根因之一。
+    """
+    raw = re.sub(r":\s*undefined\b", ":null", raw)
+    raw = re.sub(r"(?<=[,\[])\s*undefined\b", "null", raw)
+    raw = re.sub(r"\bundefined\b(?=\s*[,\]}])", "null", raw)
+    return raw
+
+
 def load_json_or_none(text: str) -> Any:
-    """尽量把响应文本解析为 JSON，失败返回 None。"""
+    """尽量把响应文本解析为 JSON（含 JS undefined 清洗），失败返回 None。"""
     if not text:
         return None
-    try:
-        return json.loads(text)
-    except Exception:
-        pass
-    try:
-        return json.loads(strip_jsonp(text))
-    except Exception:
-        return None
+    for candidate in (text, strip_jsonp(text), clean_js_undefined(text),
+                      clean_js_undefined(strip_jsonp(text))):
+        try:
+            return json.loads(candidate)
+        except Exception:
+            continue
+    return None
+
+
+def extract_youku_items(data: Any) -> List[Dict[str, Any]]:
+    """从优酷 __INITIAL_DATA__ 中提取 itemList 条目，并归一上新信号字段。
+
+    优酷把上新信息放在条目自身：
+      - updateTips: "新上线" / "有更新"（平台权威上新标记）
+      - tags[].text.title: 类型、限免集数、上线时间标签
+    """
+    out: List[Dict[str, Any]] = []
+
+    def walk(node: Any, depth: int = 0) -> None:
+        if depth > 20:
+            return
+        if isinstance(node, dict):
+            item_list = node.get("itemList")
+            if isinstance(item_list, list):
+                for it in item_list:
+                    if not isinstance(it, dict):
+                        continue
+                    title = it.get("title") or it.get("showTitle")
+                    if not isinstance(title, str) or not title.strip():
+                        continue
+                    tags: List[str] = []
+                    for tg in it.get("tags", []) or []:
+                        if isinstance(tg, dict):
+                            tx = tg.get("text", {})
+                            v = tx.get("title") if isinstance(tx, dict) else tx
+                            if isinstance(v, str) and v.strip():
+                                tags.append(v.strip())
+                    enriched = dict(it)
+                    enriched["title"] = title.strip()
+                    if str(it.get("updateTips") or "") in ("新上线", "有更新"):
+                        enriched["_youku_fresh"] = True
+                    enriched["_youku_tags"] = " / ".join(tags)
+                    # 上线时间标签诸如「今天16:00上线」「12月11日 12:00上线」
+                    for tag in tags:
+                        if "上线" in tag and not enriched.get("startDate"):
+                            enriched["startDate"] = tag
+                    out.append(enriched)
+            for value in node.values():
+                walk(value, depth + 1)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value, depth + 1)
+
+    walk(data)
+    # 按标题去重，优先保留带上新标记的条目
+    unique: Dict[str, Dict[str, Any]] = {}
+    for raw in out:
+        key = str(raw.get("title"))
+        if key not in unique or raw.get("_youku_fresh"):
+            unique[key] = raw
+    return list(unique.values())
 
 
 def walk_json_for_items(data: Any, bucket: List[Dict[str, Any]], depth: int = 0) -> None:
@@ -1194,8 +1262,35 @@ class _ReleaseVerifier:
         return empty
 
     def verify(self, item: _MediaItem) -> Tuple[bool, str]:
-        """核验单条候选；通过时回填 online_date / year。"""
+        """核验单条候选；通过时回填 online_date / year。
+
+        1.3.1 起优先信任「来源平台自带的精确上线日期」（爱奇艺 period、腾讯 publish_date、
+        优酷上线时间标签）：平台自己的日期比 TMDB 更及时准确，且能覆盖 TMDB 未收录的国产新剧。
+        只有在没有平台日期时，才退回 TMDB 精确同名核验。
+        """
         self.stats["核验"] += 1
+        today = datetime.now().date()
+
+        # 1.3.1 平台权威日期通道：日期在近 N 天内且非未来 -> 直接通过
+        platform_date = str(item.extra.get("platform_date") or "").strip()
+        if platform_date:
+            try:
+                rel = datetime.strptime(platform_date, "%Y-%m-%d").date()
+            except ValueError:
+                rel = None
+            if rel is not None:
+                if rel > today:
+                    self.stats["仅定档未上线"] += 1
+                    return False, f"平台标注日期为未来（{platform_date}）"
+                if (today - rel).days > self._days:
+                    self.stats["非近期上线"] += 1
+                    return False, f"平台标注日期非近期（{platform_date}）"
+                item.online_date = platform_date
+                item.year = platform_date[:4]
+                item.extra["verify_source"] = "platform_date"
+                self.stats["通过"] += 1
+                return True, ""
+
         if not self._api_key:
             self.stats["查询失败"] += 1
             return False, "未配置 TMDB API Key，无法核对上线日期"
@@ -1217,6 +1312,12 @@ class _ReleaseVerifier:
         date_text = str(info.get("date") or "")
         matched_name = str(info.get("name") or "")
         if not date_text or not matched_name or normalize_name(matched_name) != key:
+            # 1.3.1 平台明确标记「新上线」但 TMDB 无同名（国产新剧 TMDB 覆盖差）：
+            # 信任平台权威信号放行，日期留空，推送文案显示「近期上线」
+            if item.extra.get("platform_fresh"):
+                item.extra["verify_source"] = "platform_fresh"
+                self.stats["通过"] += 1
+                return True, ""
             self.stats["无同名作品"] += 1
             return False, "TMDB 无精确同名影视作品（疑似演员名/广告/未收录）"
 
@@ -1403,6 +1504,15 @@ class _PlatformFetcher:
         if not year:
             year = extract_year(name, online_dt.year if online_dt else "")
 
+        extra = {k: raw.get(k) for k in list(raw.keys())[:12]}
+        # 1.3.1 平台权威信号：来源自带精确上线日期 / 平台上新标记
+        if online_dt is not None:
+            extra["platform_date"] = online_dt.strftime("%Y-%m-%d")
+        if raw.get("_youku_fresh") or str(raw.get("updateTips") or "") in ("新上线", "有更新"):
+            extra["platform_fresh"] = True
+        if raw.get("_youku_tags"):
+            extra["platform_tags"] = raw.get("_youku_tags")
+
         return _MediaItem(
             platform=self.platform_key,
             platform_label=self.platform_label,
@@ -1411,7 +1521,7 @@ class _PlatformFetcher:
             name=name,
             year=year,
             online_date=online_dt.strftime("%Y-%m-%d") if online_dt else "",
-            extra={k: raw.get(k) for k in list(raw.keys())[:12]},
+            extra=extra,
         )
 
 
@@ -1496,6 +1606,12 @@ class _YoukuFetcher(_PlatformFetcher):
         ],
     }
 
+    # 1.3.1 新增：优酷 SSR 新片 / 频道页（window.__INITIAL_DATA__ 内嵌数据，免鉴权）
+    SSR_PAGES = {
+        "movie": ["https://www.youku.com/ku/webmovie", "https://www.youku.com/ku/new"],
+        "tv": ["https://www.youku.com/ku/webtv", "https://www.youku.com/ku/new"],
+    }
+
     def fetch(
         self,
         mtype: str,
@@ -1505,7 +1621,15 @@ class _YoukuFetcher(_PlatformFetcher):
         days: int = 7,
         extra: Optional[Dict[str, Any]] = None,
     ) -> List[_MediaItem]:
-        """先走通用通道（TMDB / 自定义 API / 旧 HTML），再尝试开放平台。"""
+        """优先 SSR 内嵌数据（含平台 updateTips），再走通用通道，最后开放平台兜底。"""
+        # 1.3.1 SSR 通道：实测 /ku/webtv（热播+即将上线）、/ku/webmovie、/ku/new
+        # 均返回 window.__INITIAL_DATA__，含 updateTips 权威上新标记
+        items = self._fetch_ssr(mtype)
+        if items:
+            logger.info(f"[影视上新] 优酷·{CONTENT_TYPES.get(mtype)} "
+                        f"SSR 内嵌数据返回 {len(items)} 条候选")
+            return items
+
         items = super().fetch(
             mtype=mtype, api_base=api_base, api_token=api_token,
             tmdb_key=tmdb_key, days=days, extra=extra,
@@ -1515,14 +1639,41 @@ class _YoukuFetcher(_PlatformFetcher):
 
         client_id = str((extra or {}).get("youku_client_id") or "").strip()
         if not client_id:
-            logger.warn("[影视上新] 优酷未配置开放平台 client_id，且通用通道无数据，"
-                        "本次无候选（可在插件配置中填写 youku_client_id 恢复优酷）")
+            logger.warn("[影视上新] 优酷 SSR 与通用通道均无数据，且未配置开放平台 client_id，"
+                        "本次无候选")
             return []
 
         items = self._fetch_openapi(mtype, client_id)
         if items:
             logger.info(f"[影视上新] 优酷·{CONTENT_TYPES.get(mtype)} "
                         f"开放平台返回 {len(items)} 条候选")
+        return items
+
+    def _fetch_ssr(self, mtype: str) -> List[_MediaItem]:
+        """抓取优酷 SSR 频道页的 __INITIAL_DATA__ 内嵌数据。"""
+        items: List[_MediaItem] = []
+        for url in self.SSR_PAGES.get(mtype, []):
+            try:
+                text = http_request(url, headers=build_headers("https://www.youku.com/"))
+                if not text:
+                    continue
+                parsed: List[Dict[str, Any]] = []
+                # 直接正则抓取内嵌 JSON，交 load_json_or_none 做 undefined 清洗
+                for match in re.finditer(
+                    r"window\.__INITIAL_DATA__\s*=\s*(\{.*?\})\s*;?\s*</script>",
+                    text, re.S,
+                ):
+                    data = load_json_or_none(match.group(1))
+                    if data is not None:
+                        parsed.extend(extract_youku_items(data))
+                for raw in parsed:
+                    item = self._to_media_item(raw, mtype)
+                    if item:
+                        items.append(item)
+                if items:
+                    break
+            except Exception as err:
+                logger.warn(f"[影视上新] 优酷 SSR 抓取失败 {url}：{err}")
         return items
 
     def _fetch_openapi(self, mtype: str, client_id: str) -> List[_MediaItem]:
@@ -1600,6 +1751,100 @@ class _TencentFetcher(_PlatformFetcher):
             },
         ],
     }
+
+    # 1.3.1 新增：频道页 getPage 接口（HotRank 电影 tab 服务端恒空时的替代通道）
+    GETPAGE_URL = ("https://pbaccess.video.qq.com/trpc.vector_layout.page_view."
+                   "PageService/getPage")
+    CHANNEL_IDS = {"movie": "100173", "tv": "100113"}
+
+    def fetch(
+        self,
+        mtype: str,
+        api_base: str = "",
+        api_token: str = "",
+        tmdb_key: str = "",
+        days: int = 7,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> List[_MediaItem]:
+        """先走通用通道（HotRank 等），无候选时用频道页 getPage 兜底。"""
+        items = super().fetch(
+            mtype=mtype, api_base=api_base, api_token=api_token,
+            tmdb_key=tmdb_key, days=days, extra=extra,
+        )
+        if items:
+            return items
+        items = self._fetch_getpage(mtype)
+        if items:
+            logger.info(f"[影视上新] 腾讯·{CONTENT_TYPES.get(mtype)} "
+                        f"频道页 getPage 返回 {len(items)} 条候选")
+        return items
+
+    def _fetch_getpage(self, mtype: str) -> List[_MediaItem]:
+        """复现腾讯频道页 __channel_prefetch__ 的 getPage 请求。"""
+        channel_id = self.CHANNEL_IDS.get(mtype)
+        if not channel_id:
+            return []
+        guid = "".join(random.choice(string.ascii_lowercase + string.digits)
+                       for _ in range(6)) + "-nne1"
+        url = (f"{self.GETPAGE_URL}?video_appid=3000010"
+               f"&vversion_platform=2&vdevice_guid={guid}")
+        params = {
+            "page_type": "channel", "page_id": channel_id, "scene": "channel",
+            "new_mark_label_enabled": "1", "vl_to_mvl": "", "ad_exp_ids": "",
+            "ams_cookies": "",
+            "ad_trans_data": json.dumps({"ad_request_id": "wb", "game_sessions": []}),
+            "skip_privacy_types": "0", "support_click_scan": "1",
+        }
+        bp = {
+            "params": {
+                "platform_id": "2", "caller_id": "3000010", "data_mode": "default",
+                "user_mode": "default", "specified_strategy": "",
+                "page_type": "channel", "page_id": channel_id, "scene": "channel",
+                "new_mark_label_enabled": "1",
+            },
+            "scene": "channel", "app_version": "", "abtest_bypass_id": guid,
+        }
+        body = json.dumps({"page_params": params, "page_bypass_params": bp,
+                           "page_context": None}).encode("utf-8")
+        headers = build_headers("https://v.qq.com/channel/movie")
+        headers.update({"Content-Type": "application/json", "Origin": "https://v.qq.com"})
+        try:
+            text = http_request(url, method="POST", json_body=json.loads(body.decode("utf-8")),
+                                headers=headers)
+            data = load_json_or_none(text or "")
+        except Exception as err:
+            logger.warn(f"[影视上新] 腾讯 getPage 请求失败：{err}")
+            return []
+        if not isinstance(data, dict):
+            return []
+
+        raw_items: List[Dict[str, Any]] = []
+        seen = set()
+
+        def walk(node: Any, depth: int = 0) -> None:
+            if depth > 16:
+                return
+            if isinstance(node, dict):
+                title = (node.get("mz_title") or node.get("title_pc")
+                         or node.get("title"))
+                if isinstance(title, str) and title.strip() and title not in seen:
+                    seen.add(title)
+                    enriched = dict(node)
+                    enriched["title"] = title.strip()
+                    raw_items.append(enriched)
+                for value in node.values():
+                    walk(value, depth + 1)
+            elif isinstance(node, list):
+                for value in node[:500]:
+                    walk(value, depth + 1)
+
+        walk(data.get("data", {}))
+        items: List[_MediaItem] = []
+        for raw in raw_items:
+            item = self._to_media_item(raw, mtype)
+            if item:
+                items.append(item)
+        return items
 
     def _select_subtree(self, data: Any, mtype: str) -> Any:
         """只保留指定频道的榜单，避免把综艺、动漫、纪录片榜的内容混进来。"""
@@ -1883,7 +2128,7 @@ class StreamingNewAlert(_PluginBase):
     # ---------------------------- 插件元信息 ----------------------------
     plugin_name = "影视平台上新提醒"
     plugin_desc = "监控爱奇艺 / 优酷 / 腾讯视频的电影与电视剧上新，用 TMDB 核对真实上线日期，只推送近 N 天内已上线且可在平台播放的正片，按平台分组推送提醒并永久去重。"
-    plugin_icon = "https://raw.githubusercontent.com/hmily91/MoviePilot-Plugins/main/icons/streamingnewalert.png"
+    plugin_icon = "Moviepilot_A.png"
     plugin_version = "1.3.1"
     plugin_author = "hmily"
     author_url = "https://github.com/hmily91/MoviePilot-Plugins"
