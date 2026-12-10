@@ -1,7 +1,7 @@
 {
   "id": "StreamingNewAlert",
   "name": "影视平台上新提醒",
-  "description": "监控爱奇艺 / 优酷 / 腾讯视频的电影与电视剧上新，用 TMDB 核对真实上线日期，只推送近 N 天内已上线且可在平台播放的正片，按平台分组推送提醒并永久去重。",
+  "description": "监控爱奇艺 / 优酷 / 腾讯视频的电影与电视剧上新，接入各平台免费上新数据源并用 TMDB 核对真实上线日期，只推送近 N 天内已上线且可在平台播放的正片，按平台分组推送提醒并永久去重。",
   "version": "1.3.1",
   "icon": "https://raw.githubusercontent.com/hmily91/MoviePilot-Plugins/main/icons/streamingnewalert.png",
   "author": "hmily",
@@ -23,7 +23,7 @@
     "v1.2.1": "云盘源 CI 提取加固：headless 环境改用 JS 原生点击目录跳转（修复 Playwright actionability 超时），新增整页滚动回退方案；补充协作残留行噪声过滤。",
     "v1.2.2": "修复 TMDB 中国大陆观看平台数据下线的误判（新增 CN 地区探测并去掉 watch_region=CN）；新增 TMDB 域名回退与 provider 诊断；补充优酷开放平台通道与零候选告警。",
     "v1.3.0": "新增上线日期核验闸门：用 TMDB 精确同名记录核对首播/上映日期，老剧、仅定档、无日期、演员名与广告行一律不推，并把真实上线日期写进通知；HTTP 层在代理失败时自动回退直连（修复爱奇艺接口经代理 SSL 握手失败导致的电影源整体失效）；云盘资源默认不纳入推送；日期策略默认改为严格。",
-    "v1.3.1": "修复插件图标未变更生效：同步修正主类 plugin_icon 与插件元数据。"
+    "v1.3.1": "补齐三家平台免费上新通道：优酷接入 SSR 新片/频道页内嵌数据（updateTips 官方上新标记，修复 undefined 导致的解析失败），爱奇艺识别 period 上线日期字段，腾讯新增频道页 getPage 通道（HotRank 电影榜服务端恒空时的替代）；核验闸门支持平台权威日期/上新信号，国产新剧即使 TMDB 未收录也能按平台标记及时推送。"
   },
   "config": {
     "enabled": false,
