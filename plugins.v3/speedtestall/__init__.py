@@ -64,12 +64,13 @@ CLOUDFLARE_DOWNLOAD_BYTES = 10_000_000
 SLOW_MBPS_THRESHOLD = 1.0
 
 # 爱快路由器本地 v4 API。Token 在爱快后台「系统设置 → API Token」生成，
-# 以 Authorization: Bearer 传入；设备使用自签证书，需关闭证书校验。
+# 由用户在插件配置页自行填写，源码不内置任何凭据；以 Authorization: Bearer
+# 传入；设备使用自签证书，需关闭证书校验。
 # /monitoring/interfaces-traffic 返回 wans_stat_history：爱快自身持续运行的
 # 线路测速结果（avg/max 上下行、RTT、丢包率），每 5 分钟一条。它测的是路由
 # 出口本身的线路质量，比插件从 NAS 容器内发包更权威，也不受容器限速影响。
 IKUAI_DEFAULT_URL = "https://192.168.31.1"
-IKUAI_DEFAULT_TOKEN = "Y2NhY2Q2ZDQtNGYwZS00MmE4LWE2MDAt"
+IKUAI_DEFAULT_TOKEN = ""
 IKUAI_TRAFFIC_PATH = "/api/v4.0/monitoring/interfaces-traffic"
 
 # ---------------------------------------------------------------------------
@@ -553,6 +554,8 @@ class SpeedTestAll(_PluginBase):
         """
         base = _text(self._cfg.get("ikuai_url")) or IKUAI_DEFAULT_URL
         token = _text(self._cfg.get("ikuai_token")) or IKUAI_DEFAULT_TOKEN
+        if not token:
+            raise RuntimeError("未配置爱快 API Token，请在插件配置页填写")
         url = base.rstrip("/") + IKUAI_TRAFFIC_PATH
         with self._request(
             url,
