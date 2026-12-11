@@ -63,6 +63,15 @@ CLOUDFLARE_DOWNLOAD_BYTES = 10_000_000
 # 视为不可用，改用 Cloudflare 通道重新测。
 SLOW_MBPS_THRESHOLD = 1.0
 
+# 爱快路由器本地 v4 API。Token 在爱快后台「系统设置 → API Token」生成，
+# 以 Authorization: Bearer 传入；设备使用自签证书，需关闭证书校验。
+# /monitoring/interfaces-traffic 返回 wans_stat_history：爱快自身持续运行的
+# 线路测速结果（avg/max 上下行、RTT、丢包率），每 5 分钟一条。它测的是路由
+# 出口本身的线路质量，比插件从 NAS 容器内发包更权威，也不受容器限速影响。
+IKUAI_DEFAULT_URL = "https://192.168.31.1"
+IKUAI_DEFAULT_TOKEN = "Y2NhY2Q2ZDQtNGYwZS00MmE4LWE2MDAt"
+IKUAI_TRAFFIC_PATH = "/api/v4.0/monitoring/interfaces-traffic"
+
 # ---------------------------------------------------------------------------
 # 内置节点。
 #   hosts     : IPv4 / IPv6 两个入口；科技大学有专用 IPv6 域名 test6。
@@ -151,6 +160,14 @@ NODES: list[dict[str, Any]] = [
         },
         "fallback": False,
     },
+    {
+        # 直接读取爱快路由自身的线路测速结果，不由插件发包。
+        "id": "ikuai_router",
+        "name": "爱快路由（实测线路）",
+        "protocol": "ikuai_router",
+        "hosts": {"ipv4": IKUAI_DEFAULT_URL, "ipv6": IKUAI_DEFAULT_URL},
+        "fallback": False,
+    },
 ]
 
 DEFAULTS: dict[str, Any] = {
@@ -164,6 +181,8 @@ DEFAULTS: dict[str, Any] = {
     "use_proxy": False,
     "fallback": True,
     "measure_upload": True,
+    "ikuai_url": IKUAI_DEFAULT_URL,
+    "ikuai_token": IKUAI_DEFAULT_TOKEN,
 }
 
 
@@ -247,11 +266,11 @@ class SpeedTestAll(_PluginBase):
 
     plugin_name = "全能测速"
     plugin_desc = (
-        "科技大学/爱快官方/测速网/东北大学/南京大学五节点 + Cloudflare 出口测速，"
-        "含延迟、下载与上传，支持 IPv4/IPv6 双栈与不可达自动回落"
+        "新增爱快路由节点：直接读取爱快实测线路速率（下载/上传/延迟/丢包）并推送；"
+        "另含科技大学/测速网/东北大学/南京大学与 Cloudflare 出口，IPv4/IPv6 双栈"
     )
     plugin_icon = ICON_URL
-    plugin_version = "1.2.0"
+    plugin_version = "1.3.0"
     plugin_author = "hmily"
     author_url = "https://github.com/hmily91/MoviePilot-Plugins"
     plugin_config_prefix = "speedtestall_"
@@ -360,9 +379,9 @@ class SpeedTestAll(_PluginBase):
                 "component": "VForm",
                 "content": [
                     row((12, [alert(
-                        "内置 5 个指定节点 + Cloudflare 出口节点，测量延迟、下载与上传，支持 IPv4/IPv6 双栈。"
-                        "校园节点不可达时回落 Cloudflare；speedtest.net 近端服务器被限速到 <1 Mbps 时"
-                        "自动改用 Cloudflare 重测，结果中 via 字段会标明真实通道。"
+                        "「爱快路由（实测线路）」直接读取爱快路由自身测出的线路速率（下载/上传/延迟/丢包），"
+                        "数值来自路由、不经过本机测速；其余节点由插件发包测量。"
+                        "校园节点不可达时回落 Cloudflare，via 字段标明真实通道。"
                     )])),
                     row(
                         (6, [field("enabled", "VSwitch", label="启用插件")]),
@@ -403,9 +422,19 @@ class SpeedTestAll(_PluginBase):
                         (4, [field("fallback", "VSwitch", label="节点不可达时自动回落")]),
                         (4, [field("use_proxy", "VSwitch", label="使用系统代理")]),
                     ),
+                    row(
+                        (6, [field("ikuai_url", "VTextField", label="爱快路由地址",
+                                   placeholder=IKUAI_DEFAULT_URL,
+                                   **{"persistent-hint": True,
+                                      "hint": "爱快后台地址，默认 https://192.168.31.1"})]),
+                        (6, [field("ikuai_token", "VTextField", label="爱快 API Token",
+                                   placeholder="在爱快后台 系统设置 → API Token 生成",
+                                   **{"persistent-hint": True,
+                                      "hint": "用于读取线路测速历史，勿泄露"})]),
+                    ),
                     row((12, [alert(
                         "「使用系统代理」默认关闭：本机代理会转发测速流量并可能导致 403 或测速失真；"
-                        "仅当宿主机必须经代理出网时才开启。", "warning"
+                        "仅当宿主机必须经代理出网时才开启。爱快节点走内网直连，不受该开关影响。", "warning"
                     )])),
                     row((12, [{
                         "component": "VBtn",
@@ -446,20 +475,23 @@ class SpeedTestAll(_PluginBase):
     def _log(self, message: str) -> None:
         logger.info(f"【{self.plugin_name}】{message}")
 
-    def _opener(self, stack: str):
-        if stack not in self._opener_cache:
+    def _opener(self, stack: str, insecure: bool = False):
+        # 爱快是内网自签证书，单独用不校验证书的 opener；公网节点仍严格校验。
+        key = f"{stack}:{'insecure' if insecure else 'secure'}"
+        if key not in self._opener_cache:
             family = {
                 "ipv4": socket.AF_INET,
                 "ipv6": socket.AF_INET6,
             }.get(stack)
             proxies = None if self._cfg.get("use_proxy") else {}
+            context = ssl._create_unverified_context() if insecure else None
             handlers: list[Any] = [
                 urllib.request.ProxyHandler(proxies),
                 _FamilyHTTPHandler(family),
-                _FamilyHTTPSHandler(family),
+                _FamilyHTTPSHandler(family, context=context),
             ]
-            self._opener_cache[stack] = urllib.request.build_opener(*handlers)
-        return self._opener_cache[stack]
+            self._opener_cache[key] = urllib.request.build_opener(*handlers)
+        return self._opener_cache[key]
 
     def _request(
         self,
@@ -469,11 +501,12 @@ class SpeedTestAll(_PluginBase):
         data: Optional[bytes] = None,
         method: Optional[str] = None,
         headers: Optional[dict[str, str]] = None,
+        insecure: bool = False,
     ):
         final_headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
         final_headers.update(headers or {})
         req = urllib.request.Request(url, data=data, headers=final_headers, method=method)
-        return self._opener(stack).open(req, timeout=timeout)
+        return self._opener(stack, insecure=insecure).open(req, timeout=timeout)
 
     def _stacks(self) -> list[str]:
         selected = _text(self._cfg.get("ip_stack")) or "auto"
@@ -509,6 +542,84 @@ class SpeedTestAll(_PluginBase):
     # ------------------------------------------------------------------
     # 协议实现
     # ------------------------------------------------------------------
+
+    def _measure_ikuai(self, stack: str, timeout: int) -> dict[str, Any]:
+        """读取爱快路由自身的线路测速历史，返回统一结构。
+
+        爱快 v4 API 没有开放「立即测速」的写接口（UI 上按钮走内部通道），
+        但 /monitoring/interfaces-traffic 暴露了它持续测出的 wans_stat_history，
+        每 5 分钟一条，含 avg/max 上下行、RTT 与丢包率。取最新一条 wan1 记录
+        （无 wan1 时退而取 all），即为路由当前实测的线路质量。
+        """
+        base = _text(self._cfg.get("ikuai_url")) or IKUAI_DEFAULT_URL
+        token = _text(self._cfg.get("ikuai_token")) or IKUAI_DEFAULT_TOKEN
+        url = base.rstrip("/") + IKUAI_TRAFFIC_PATH
+        with self._request(
+            url,
+            stack=stack,
+            timeout=max(timeout, 10),
+            headers={
+                "Authorization": "Bearer " + token,
+                "Accept": "application/json",
+            },
+            insecure=True,
+        ) as response:
+            raw = response.read(2_000_000)
+        if self._is_html(raw):
+            raise RuntimeError("爱快返回了登录页而非 API 数据，请检查 Token")
+        body = raw.decode("utf-8", "ignore")
+        payload = json.loads(body)
+        if payload.get("code") not in (0, 20000):
+            raise RuntimeError(
+                f"爱快 API 错误 {payload.get('code')}: {payload.get('message')}"
+            )
+        rows = (((payload.get("results") or {}).get("wans_stat_history")) or [])
+        if not rows:
+            raise RuntimeError("爱快暂无线路测速记录，请先在路由 UI 开启线路监控")
+        # 同一个 timestamp 会有 all / wan1 / wan2 多行，优先取实际拨号的 wan1。
+        latest_ts = max(int(row.get("timestamp") or 0) for row in rows)
+        same_ts = [row for row in rows if int(row.get("timestamp") or 0) == latest_ts]
+        chosen = next(
+            (row for row in same_ts if str(row.get("interface")) == "wan1"),
+            None,
+        ) or next(
+            (row for row in same_ts if str(row.get("interface")) == "all"),
+            same_ts[0],
+        )
+
+        def _number(key: str) -> Optional[float]:
+            try:
+                value = float(str(chosen.get(key, "")).strip())
+                return round(value, 2)
+            except (TypeError, ValueError):
+                return None
+
+        avg_down = _number("avg_download")
+        max_down = _number("max_download")
+        avg_up = _number("avg_upload")
+        max_up = _number("max_upload")
+        rtt = _number("avg_rtt")
+        loss = _number("drop_rate")
+        # 优先用峰值速率作为「实测线路速率」，与爱快 UI 展示口径一致；
+        # 峰值缺失时退回均值。
+        download = max_down if max_down is not None else avg_down
+        upload = max_up if max_up is not None else avg_up
+        if download is None:
+            raise RuntimeError("爱快测速记录中没有有效下载速率")
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(latest_ts))
+        return {
+            "ping_ms": rtt,
+            "download_mbps": download,
+            "upload_mbps": upload,
+            "avg_download_mbps": avg_down,
+            "avg_upload_mbps": avg_up,
+            "max_download_mbps": max_down,
+            "max_upload_mbps": max_up,
+            "loss_rate": loss,
+            "measured_at": stamp,
+            "wan": str(chosen.get("interface") or ""),
+            "via": f"爱快路由实测（{stamp}，{chosen.get('interface')}）",
+        }
 
     def _ookla_base(self, stack: str, timeout: int) -> str:
         """取一台**当前可用**的 speedtest.net 近端服务器基址。
@@ -738,6 +849,30 @@ class SpeedTestAll(_PluginBase):
             origin_error = ""
             fallback_error = ""
 
+            # 爱快节点直接读取路由实测数据，不做发包测速与回落。
+            if node["protocol"] == "ikuai_router":
+                try:
+                    measured = self._measure_ikuai(primary_stack, timeout)
+                    measured.update(
+                        {
+                            "id": node["id"],
+                            "name": node["name"],
+                            "ip_stack": primary_stack,
+                            "error": "",
+                        }
+                    )
+                    item = measured
+                except Exception as error:
+                    item["error"] = f"{type(error).__name__}: {error}"
+                results.append(item)
+                self._log(
+                    f"{node['name']}：下载={item['download_mbps']}Mbps "
+                    f"上传={item['upload_mbps']}Mbps 延迟={item['ping_ms']}ms "
+                    f"丢包={item.get('loss_rate')}% 采样={item.get('measured_at')} "
+                    f"错误={item['error'] or '无'}"
+                )
+                continue
+
             def _try_channel(protocol: str, label: str, note: str):
                 nonlocal fallback_error
                 probe = self._probe_node(protocol, node["name"])
@@ -828,6 +963,12 @@ class SpeedTestAll(_PluginBase):
                 f"下载 {item['download_mbps'] if item['download_mbps'] is not None else '—'} Mbps，"
                 f"上传 {item['upload_mbps'] if item['upload_mbps'] is not None else '—'} Mbps"
             )
+            if item.get("avg_download_mbps") is not None:
+                lines.append(
+                    f"  均值下载 {item['avg_download_mbps']} / 上传 "
+                    f"{item.get('avg_upload_mbps')} Mbps，丢包 "
+                    f"{item.get('loss_rate') if item.get('loss_rate') is not None else '—'}%"
+                )
             if item["via"] != item["name"]:
                 lines.append(f"  通道：{item['via']}")
             if item["error"]:

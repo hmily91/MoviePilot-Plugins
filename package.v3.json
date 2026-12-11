@@ -103,9 +103,9 @@
   },
   "SpeedTestAll": {
     "name": "全能测速",
-    "description": "接入科技大学、爱快官方、测速网、东北大学、南京大学五个测速节点与 Cloudflare 出口，测量延迟、下载与上传速率，支持 IPv4/IPv6 双栈、不可达限速自动回落、定时执行与结果通知。",
-    "labels": "工具,测速,网络,IPv6,通知",
-    "version": "1.2.0",
+    "description": "接入爱快路由实测线路、科技大学、测速网、东北大学、南京大学与 Cloudflare 出口，读取/测量延迟、下载与上传速率；爱快节点直接读取路由自身测速结果（含丢包率），支持 IPv4/IPv6 双栈、定时执行与结果通知。",
+    "labels": "工具,测速,网络,爱快,IPv6,通知",
+    "version": "1.3.0",
     "release": true,
     "icon": "https://raw.githubusercontent.com/hmily91/MoviePilot-Plugins/main/icons/speedtestall.png",
     "author": "hmily",
@@ -114,7 +114,8 @@
     "history": {
       "v1.0.0": "首次发布：五节点（科技大学/爱快官方/测速网/东北大学/南京大学）延迟与下载测速、Cron 定时、配置页「立即运行一次」按钮、结果通知与历史报告持久化。",
       "v1.1.0": "修复大面积测速失败：修正 LibreSpeed backend 与 Ookla 下载端点、默认绕过本机代理；新增上传测速与 IPv4/IPv6 双栈（科技大学 test6 节点），节点不可达自动回落并在报告中标注。",
-      "v1.2.0": "新增 Cloudflare 出口测速通道：校园节点不可达优先回落 Cloudflare，Ookla 近端服务器限速（<1Mbps）时自动改用 Cloudflare 重测，解决速率只有 0.4Mbps 的问题。"
+      "v1.2.0": "新增 Cloudflare 出口测速通道：校园节点不可达优先回落 Cloudflare，Ookla 近端服务器限速（<1Mbps）时自动改用 Cloudflare 重测，解决速率只有 0.4Mbps 的问题。",
+      "v1.3.0": "新增「爱快路由（实测线路）」节点：通过爱快 v4 API Token 读取路由自身测速结果（下载/上传/RTT/丢包），并随报告与通知推送。"
     }
   }
 }
