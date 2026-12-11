@@ -37,7 +37,7 @@
     "fallback": true,
     "measure_upload": true,
     "ikuai_url": "https://192.168.31.1",
-    "ikuai_token": "Y2NhY2Q2ZDQtNGYwZS00MmE4LWE2MDAt"
+    "ikuai_token": ""
   },
   "schema": {
     "type": "object",
@@ -140,8 +140,8 @@
       "ikuai_token": {
         "type": "string",
         "title": "爱快 API Token",
-        "description": "在爱快后台 系统设置 → API Token 生成，用于读取线路测速历史",
-        "default": "Y2NhY2Q2ZDQtNGYwZS00MmE4LWE2MDAt"
+        "description": "在爱快后台 系统设置 → API Token 生成，用于读取线路测速历史；请自行填写，源码不内置凭据",
+        "default": ""
       }
     },
     "required": [
