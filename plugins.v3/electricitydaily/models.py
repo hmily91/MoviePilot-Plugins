@@ -126,6 +126,7 @@ class Report:
     data_date: str = ""
     missing: list[str] = field(default_factory=list)
     fetched_at: str = ""
+    balance_from_cache: bool = False
 
     def add_missing(self, name: str) -> None:
         if name not in self.missing:

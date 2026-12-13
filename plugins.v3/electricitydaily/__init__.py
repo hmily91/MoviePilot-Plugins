@@ -85,7 +85,7 @@ class ElectricityDaily(_PluginBase):
 
     plugin_name = "电费日报"
     plugin_desc = "每日模拟网上国网 App 登录取数，推送用电量、余额与阶梯电量剩余，避开网页限流。"
-    plugin_icon = "https://raw.githubusercontent.com/hmily91/MoviePilot-Plugins/main/icons/electricitydaily.png"
+    plugin_icon = "Moviepilot_A.png"
     plugin_version = "1.1.2"
     plugin_author = "hmily"
     author_url = "https://github.com/hmily91/MoviePilot-Plugins"
@@ -403,6 +403,51 @@ class ElectricityDaily(_PluginBase):
         })
         logger.info("电费日报：阶梯结果已缓存 %d 个户号（%s）", len(filled), year_month)
 
+    # ── 余额缓存：c16/f01 常被服务端限流（101005/S1005），取到就存、失败就回退 ──
+    _BALANCE_CACHE_KEY = "balance_cache"
+    _BALANCE_TTL_S = 3 * 86400  # 3 天；限流窗口通常几小时到一天，足够兜底
+
+    def _load_balance_cache(self) -> dict[str, Any]:
+        try:
+            data = self.get_data(self._BALANCE_CACHE_KEY) or {}
+        except Exception:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _cached_balance(self, cons_no: str, cache: dict[str, Any]) -> dict[str, float | None] | None:
+        """缓存未过期且有该户号则返回余额三元组，否则 None。"""
+        import time as _time
+        saved = float(cache.get("saved_at") or 0)
+        if not saved or _time.time() - saved > self._BALANCE_TTL_S:
+            return None
+        item = (cache.get("items") or {}).get(cons_no)
+        if not isinstance(item, dict) or item.get("balance") is None:
+            return None
+        return {
+            "balance": float(item["balance"]),
+            "month_fee": item.get("month_fee"),
+            "history_owe": item.get("history_owe"),
+        }
+
+    @staticmethod
+    def _balance_to_dict(report: Report) -> dict[str, Any]:
+        return {
+            "balance": report.balance,
+            "month_fee": report.month_fee,
+            "history_owe": report.history_owe,
+        }
+
+    def _save_balance_cache(self, filled: dict[str, Report]) -> None:
+        import time as _time
+        cache = self._load_balance_cache()
+        items = cache.get("items") if isinstance(cache.get("items"), dict) else {}
+        for cons_no, report in filled.items():
+            items[cons_no] = self._balance_to_dict(report)
+        self.save_data(self._BALANCE_CACHE_KEY, {
+            "items": items, "saved_at": _time.time(),
+        })
+        logger.info("电费日报：余额结果已缓存 %d 个户号", len(filled))
+
     def _remember(self, status: str, reports: list[Report] | None = None) -> None:
         self._last_status = status
         snapshot: dict[str, Any] = {"status": status}
@@ -460,6 +505,8 @@ class ElectricityDaily(_PluginBase):
             reports: list[Report] = []
             ladder_cache = self._load_ladder_cache()
             ladder_filled: dict[str, tuple[list[Tier], int | None]] = {}
+            balance_cache = self._load_balance_cache()
+            balance_filled: dict[str, Report] = {}
             need_web_cons: list[tuple[Report, dict[str, Any]]] = []  # 缓存没命中、需网页补的户号
             for door in doors:
                 cons_no = str(door.get("consNo_dst") or door.get("consNo") or "")
@@ -484,6 +531,20 @@ class ElectricityDaily(_PluginBase):
                     ladder_plain=None,
                     today=today,
                 )
+                # 余额：取到就写缓存；本轮被限流/接口繁忙取空则回退上次成功值，
+                # 而不是显示"暂无数据"——这正是 APP 端"缓存优先"的稳定来源。
+                if report.balance is not None:
+                    balance_filled[cons_no] = report
+                else:
+                    cached_bal = self._cached_balance(cons_no, balance_cache)
+                    if cached_bal:
+                        report.balance = cached_bal["balance"]
+                        report.month_fee = cached_bal.get("month_fee")
+                        report.history_owe = cached_bal.get("history_owe")
+                        report.balance_from_cache = True
+                        report.missing = [m for m in report.missing if m != "账户余额"]
+                        logger.info("电费日报：户号 %s 余额沿用缓存 %.2f 元",
+                                    cons_no[-4:], report.balance)
                 # 1) 优先用缓存的阶梯（免登录、避开网页限流）
                 cached = self._cached_ladder(cons_no, year_month, ladder_cache)
                 if cached:
@@ -531,6 +592,9 @@ class ElectricityDaily(_PluginBase):
                     if ladder_filled:
                         self._save_ladder_cache(year_month, ladder_filled)
                 # web_client 由外层 finally 统一关闭
+
+            if balance_filled:
+                self._save_balance_cache(balance_filled)
 
             if not reports:
                 raise DataError("未生成任何报告")

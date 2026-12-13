@@ -615,6 +615,85 @@ class AppChannelTest(unittest.TestCase):
         )
         self.assertFalse(ch._authenticated)  # 只剩 1 小时，强制重登
 
+    def test_login_throttle_blocks_force_relogin_twice_in_one_round(self) -> None:
+        """会话被判死时，同轮内第二次 force 重登必须被节流拦下。"""
+        import base64
+        import time
+        from electricitydaily.app_client import AppChannel
+
+        store: dict[str, Any] = {
+            "app_device": {"seed_b64": base64.b64encode(b"s" * 32).decode(),
+                           "boot_epoch_ms": 1700000000000},
+            "app_session": {"account": "13800000000", "token": "t" * 40,
+                            "user_id": "u1", "expires_at": time.time() + 20 * 86400,
+                            "last_login_at": time.time() - 5 * 86400, "accounts": []},
+        }
+        ch = AppChannel(
+            account="13800000000", password_digest="a" * 32,
+            data_getter=lambda k: store.get(k),
+            data_setter=lambda k, v: store.__setitem__(k, v),
+            logger=mock.MagicMock(),
+        )
+        ch._reauthed_this_round = True  # 本轮已经重登过一次
+        with self.assertRaises(LoginError) as ctx:
+            ch.login(force=True)
+        self.assertEqual(ctx.exception.reason, "rate_limited")
+
+    def test_login_throttle_blocks_short_interval(self) -> None:
+        """距上次真实登录不足最小间隔时，force 重登被拦。"""
+        import base64
+        import time
+        from electricitydaily.app_client import AppChannel
+
+        store: dict[str, Any] = {
+            "app_device": {"seed_b64": base64.b64encode(b"s" * 32).decode(),
+                           "boot_epoch_ms": 1700000000000},
+            "app_session": {"account": "13800000000", "token": "t" * 40,
+                            "user_id": "u1", "expires_at": time.time() + 20 * 86400,
+                            "last_login_at": time.time() - 30, "accounts": []},
+        }
+        ch = AppChannel(
+            account="13800000000", password_digest="a" * 32,
+            data_getter=lambda k: store.get(k),
+            data_setter=lambda k, v: store.__setitem__(k, v),
+            logger=mock.MagicMock(),
+        )
+        with self.assertRaises(LoginError) as ctx:
+            ch.login(force=True)
+        self.assertEqual(ctx.exception.reason, "rate_limited")
+
+    def test_login_throttle_allows_first_and_normal_renewal(self) -> None:
+        """首次登录（无令牌）与到期正常续期（force=False）不受节流影响。"""
+        import base64
+        import time
+        from electricitydaily.app_client import AppChannel
+
+        def build(token: str, last_login_at: float) -> AppChannel:
+            store: dict[str, Any] = {
+                "app_device": {"seed_b64": base64.b64encode(b"s" * 32).decode(),
+                               "boot_epoch_ms": 1700000000000},
+                "app_session": {"account": "13800000000", "token": token,
+                                "user_id": "u1", "expires_at": time.time() + 3600,
+                                "last_login_at": last_login_at, "accounts": []},
+            }
+            return AppChannel(
+                account="13800000000", password_digest="a" * 32,
+                data_getter=lambda k: store.get(k),
+                data_setter=lambda k, v: store.__setitem__(k, v),
+                logger=mock.MagicMock(),
+            )
+
+        called: list[int] = []
+        first = build("", 0)
+        first._do_login = lambda **kw: called.append(1)  # type: ignore[method-assign]
+        first.login()
+        self.assertEqual(len(called), 1)
+
+        renewal = build("t" * 40, time.time())
+        renewal._do_login = lambda **kw: called.append(2)  # type: ignore[method-assign]
+        renewal.login()  # 到期续期，force=False，token 非空 -> 不应被节流
+        self.assertEqual(len(called), 2)
+
 
 class LadderParseTest(unittest.TestCase):
     """阶梯解析必须拦截月账单假数据，只认真实档位电量。"""
@@ -709,6 +788,113 @@ class LadderCacheTest(unittest.TestCase):
         p._save_ladder_cache("2026-11", {"123": ([Tier(1, 2160, 708, 1452)], 1)})
         store["ladder_cache"]["saved_at"] -= 8 * 86400
         self.assertIsNone(p._cached_ladder("123", "2026-11", p._load_ladder_cache()))
+
+
+class BalanceCacheTest(unittest.TestCase):
+    """余额缓存：取到写缓存、取空回退、过期失效、回退值在通知里标注。"""
+
+    def make_plugin(self) -> Any:
+        p = electricitydaily.ElectricityDaily()
+        p.update_config = lambda c, plugin_id=None: True  # type: ignore[method-assign]
+        p.save_data = lambda k, v, plugin_id=None: None  # type: ignore[method-assign]
+        p.get_data = lambda k=None, plugin_id=None: None  # type: ignore[method-assign]
+        p.post_message = lambda **kw: None  # type: ignore[method-assign]
+        return p
+
+    def test_balance_cache_roundtrip_and_expiry(self) -> None:
+        from electricitydaily.models import Report
+
+        p = self.make_plugin()
+        store: dict[str, Any] = {}
+        p.get_data = lambda k=None, plugin_id=None: store.get(k)  # type: ignore[method-assign]
+        p.save_data = lambda k, v, plugin_id=None: store.__setitem__(k, v)  # type: ignore[method-assign]
+        report = Report(cons_no="123", balance=36.14, month_fee=12.5, history_owe=0.0)
+        p._save_balance_cache({"123": report})
+        got = p._cached_balance("123", p._load_balance_cache())
+        self.assertIsNotNone(got)
+        self.assertEqual(got["balance"], 36.14)
+        self.assertEqual(got["month_fee"], 12.5)
+        store["balance_cache"]["saved_at"] -= 4 * 86400
+        self.assertIsNone(p._cached_balance("123", p._load_balance_cache()))
+
+    def test_cached_balance_removes_missing_marker(self) -> None:
+        """回退余额后，missing 不再含账户余额，且通知里带缓存角标。"""
+        from electricitydaily.models import Report
+
+        p = self.make_plugin()
+        report = Report(cons_no="123", missing=["账户余额"])
+        cached = {"balance": 36.14, "month_fee": 12.5, "history_owe": 0.0}
+        report.balance = cached["balance"]
+        report.month_fee = cached["month_fee"]
+        report.history_owe = cached["history_owe"]
+        report.balance_from_cache = True
+        report.missing = [m for m in report.missing if m != "账户余额"]
+        self.assertNotIn("账户余额", report.missing)
+        text = message.build_text(report)
+        self.assertIn("账户余额：36.14 元（沿用上次成功值）", text)
+
+    def test_refresh_uses_cached_balance_when_fetch_empty(self) -> None:
+        """端到端：App 余额取空时，refresh 应回退缓存并推送，不再显示暂无数据。"""
+        import time
+
+        plugin = self.make_plugin()
+        store: dict[str, Any] = {
+            "balance_cache": {
+                "items": {"123456789": {"balance": 36.14, "month_fee": 12.5, "history_owe": 0.0}},
+                "saved_at": time.time(),
+            },
+        }
+        messages: list[dict[str, str]] = []
+        plugin.get_data = lambda k=None, plugin_id=None: store.get(k)  # type: ignore[method-assign]
+        plugin.save_data = lambda k, v, plugin_id=None: store.__setitem__(k, v)  # type: ignore[method-assign]
+        plugin.post_message = lambda **kw: messages.append(kw)  # type: ignore[method-assign]
+        plugin.init_plugin({"enabled": True, "username": "13800000000",
+                            "password": "pw", "notify_on_error": True})
+
+        original_app = electricitydaily.AppChannel
+        original_web = electricitydaily.StateGridClient
+
+        class FakeAccount:
+            def as_door(self) -> dict[str, Any]:
+                return {"consNo_dst": "123456789", "consNo": "123456789",
+                        "proNo": "11102", "orgNo": "11102", "constType": "01"}
+
+        class EmptyBalanceApp:
+            def __init__(self, **kwargs: Any) -> None:
+                self.accounts = [FakeAccount()]
+
+            def login(self) -> None:
+                pass
+
+            def fetch_daily(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                return daily_payload()
+
+            def fetch_balance(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                return {}
+
+            def fetch_ladder(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                return {}
+
+        class FailingWeb:
+            def __init__(self, **kwargs: Any) -> None:
+                pass
+
+            def login(self) -> None:
+                raise LoginError("rate_limited")
+
+            def close(self) -> None:
+                pass
+
+        electricitydaily.AppChannel = EmptyBalanceApp  # type: ignore[assignment]
+        electricitydaily.StateGridClient = FailingWeb  # type: ignore[assignment]
+        try:
+            plugin.refresh()
+        finally:
+            electricitydaily.AppChannel = original_app  # type: ignore[assignment]
+            electricitydaily.StateGridClient = original_web  # type: ignore[assignment]
+        self.assertEqual(len(messages), 1)
+        self.assertIn("账户余额：36.14 元（沿用上次成功值）", messages[0]["text"])
+        self.assertNotIn("账户余额：暂无数据", messages[0]["text"])
 
 
 if __name__ == "__main__":

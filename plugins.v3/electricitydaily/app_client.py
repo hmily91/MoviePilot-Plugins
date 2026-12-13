@@ -38,6 +38,7 @@ APP_VERSION = "3.2.3"
 CHINA = timezone(timedelta(hours=8))
 TOKEN_LIFE_SAFETY_S = 86400          # 剩余不足一天就提前重登
 TOKEN_CACHE_MS = 14_400_000          # 设备令牌 4 小时缓存（对齐 App 的 Hawk 行为）
+MIN_LOGIN_INTERVAL_S = 600           # 两次真实登录最小间隔 10 分钟，防同轮逐户重登
 TIMEOUT_SECONDS = 30
 GAP_MIN_S, GAP_MAX_S = 0.3, 0.5
 SESSION_KEY = "app_session"
@@ -220,6 +221,8 @@ class AppChannel:
         self.raw_accounts: list[dict[str, Any]] = []
         self.expires_at = 0.0
         self.cooldown_until = 0.0
+        self.last_login_at = 0.0
+        self._reauthed_this_round = False
         self._authenticated = False
         self._device: Any = None
         self._profile: Any = None
@@ -300,6 +303,7 @@ class AppChannel:
         self.province = str(data.get("province") or "")
         self.expires_at = float(data.get("expires_at") or 0)
         self.cooldown_until = float(data.get("cooldown_until") or 0)
+        self.last_login_at = float(data.get("last_login_at") or 0)
         self.raw_accounts = [v for v in (data.get("accounts") or []) if isinstance(v, dict)]
         self.accounts = [AppAccount.from_api(v) for v in self.raw_accounts]
         left = self.expires_at - time.time()
@@ -315,6 +319,7 @@ class AppChannel:
             "province": self.province,
             "expires_at": self.expires_at,
             "cooldown_until": self.cooldown_until,
+            "last_login_at": self.last_login_at,
             "accounts": self.raw_accounts,
             "saved_at": int(time.time()),
         })
@@ -404,6 +409,7 @@ class AppChannel:
         self._authenticated = True
         self.cooldown_until = 0.0
         self.last_error = ""
+        self.last_login_at = time.time()
         self._save_session()
         self.log.info("App 登录成功：令牌 %d 字符、有效期 %d 天、户号 %d 块",
                       len(self.token), life // 86400, len(self.accounts))
@@ -423,8 +429,23 @@ class AppChannel:
             raise LoginError("rate_limited", "当天已被限流，冷却到 24 点")
         if self._authenticated and not force:
             return
+        # 登录节流：会话被服务端提前作废时，_authed() 会逐户号 force 重登。
+        # 一旦本轮已经真实登录过，或距上次登录不足最小间隔，就不再碰登录接口，
+        # 抛 rate_limited 让该户号按缺数处理（余额由插件层回退缓存），避免撞 RK001。
+        now = time.time()
+        if (force or not self.token) and (
+            self._reauthed_this_round
+            or (self.last_login_at and now - self.last_login_at < MIN_LOGIN_INTERVAL_S)
+        ):
+            self.log.warning(
+                "App 通道登录节流：本轮已重登=%s，距上次登录 %.0f 秒，跳过本次登录",
+                self._reauthed_this_round,
+                (now - self.last_login_at) if self.last_login_at else -1,
+            )
+            raise LoginError("rate_limited", "登录过于频繁，本轮跳过以保护登录额度")
         self.needs_device_sms = False
         self.last_error = ""
+        self._reauthed_this_round = True
         # 若配置了短信验证码，带上重新登录；否则走纯密码
         if self.sms_code:
             self._do_login(code=self.sms_code, code_key=self._last_code_key())
