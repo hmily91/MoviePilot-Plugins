@@ -791,7 +791,7 @@ class LadderCacheTest(unittest.TestCase):
 
 
 class BalanceCacheTest(unittest.TestCase):
-    """余额缓存：取到写缓存、取空回退、过期失效、回退值在通知里标注。"""
+    """余额缓存：取到写缓存、取空回退、过期仍沿用并标注天数、回退值在通知里标注。"""
 
     def make_plugin(self) -> Any:
         p = electricitydaily.ElectricityDaily()
@@ -802,6 +802,7 @@ class BalanceCacheTest(unittest.TestCase):
         return p
 
     def test_balance_cache_roundtrip_and_expiry(self) -> None:
+        """缓存过期不再返回 None，而是仍返回旧值并带上 age_days 供标注。"""
         from electricitydaily.models import Report
 
         p = self.make_plugin()
@@ -814,8 +815,18 @@ class BalanceCacheTest(unittest.TestCase):
         self.assertIsNotNone(got)
         self.assertEqual(got["balance"], 36.14)
         self.assertEqual(got["month_fee"], 12.5)
+        self.assertLess(got["age_days"], 1)
+        #  simulated 4 天前缓存：仍返回值，age_days 标记过期天数
         store["balance_cache"]["saved_at"] -= 4 * 86400
-        self.assertIsNone(p._cached_balance("123", p._load_balance_cache()))
+        stale = p._cached_balance("123", p._load_balance_cache())
+        self.assertIsNotNone(stale)
+        self.assertEqual(stale["balance"], 36.14)
+        self.assertGreaterEqual(stale["age_days"], 4)
+
+    def test_no_cache_still_missing(self) -> None:
+        """从未成功取到过余额（无缓存）时仍需显示暂无数据，绝不编造。"""
+        p = self.make_plugin()
+        self.assertIsNone(p._cached_balance("999", {}))
 
     def test_cached_balance_removes_missing_marker(self) -> None:
         """回退余额后，missing 不再含账户余额，且通知里带缓存角标。"""
@@ -895,6 +906,78 @@ class BalanceCacheTest(unittest.TestCase):
         self.assertEqual(len(messages), 1)
         self.assertIn("账户余额：36.14 元（沿用上次成功值）", messages[0]["text"])
         self.assertNotIn("账户余额：暂无数据", messages[0]["text"])
+
+    def test_stale_cache_still_shows_value_with_expiry_notice(self) -> None:
+        """端到端：缓存已过期 5 天仍继续显示余额，并标注过期天数，不再显示暂无数据。"""
+        import time
+
+        plugin = self.make_plugin()
+        store: dict[str, Any] = {
+            "balance_cache": {
+                "items": {"123456789": {"balance": 36.14, "month_fee": 12.5, "history_owe": 0.0}},
+                "saved_at": time.time() - 5 * 86400,
+            },
+        }
+        messages: list[dict[str, str]] = []
+        plugin.get_data = lambda k=None, plugin_id=None: store.get(k)  # type: ignore[method-assign]
+        plugin.save_data = lambda k, v, plugin_id=None: store.__setitem__(k, v)  # type: ignore[method-assign]
+        plugin.post_message = lambda **kw: messages.append(kw)  # type: ignore[method-assign]
+        plugin.init_plugin({"enabled": True, "username": "13800000000",
+                            "password": "pw", "notify_on_error": True})
+
+        original_app = electricitydaily.AppChannel
+        original_web = electricitydaily.StateGridClient
+
+        class FakeAccount:
+            def as_door(self) -> dict[str, Any]:
+                return {"consNo_dst": "123456789", "consNo": "123456789",
+                        "proNo": "11102", "orgNo": "11102", "constType": "01"}
+
+        class EmptyBalanceApp:
+            def __init__(self, **kwargs: Any) -> None:
+                self.accounts = [FakeAccount()]
+
+            def login(self) -> None:
+                pass
+
+            def fetch_daily(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                return daily_payload()
+
+            def fetch_balance(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                return {}
+
+            def fetch_ladder(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                return {}
+
+        class FailingWeb:
+            def __init__(self, **kwargs: Any) -> None:
+                pass
+
+            def login(self) -> None:
+                raise LoginError("rate_limited")
+
+            def close(self) -> None:
+                pass
+
+        electricitydaily.AppChannel = EmptyBalanceApp  # type: ignore[assignment]
+        electricitydaily.StateGridClient = FailingWeb  # type: ignore[assignment]
+        try:
+            plugin.refresh()
+        finally:
+            electricitydaily.AppChannel = original_app  # type: ignore[assignment]
+            electricitydaily.StateGridClient = original_web  # type: ignore[assignment]
+        self.assertEqual(len(messages), 1)
+        self.assertIn("账户余额：36.14 元（缓存已过期 5 天，仅供参考", messages[0]["text"])
+        self.assertNotIn("账户余额：暂无数据", messages[0]["text"])
+
+    def test_message_expiry_notice(self) -> None:
+        """消息层：stale_days>0 显示过期提醒，否则沿用上次成功值。"""
+        from electricitydaily.models import Report
+
+        stale = Report(cons_no="123", balance=36.14, balance_from_cache=True, balance_stale_days=5)
+        self.assertIn("缓存已过期 5 天", message.build_text(stale))
+        fresh = Report(cons_no="123", balance=36.14, balance_from_cache=True, balance_stale_days=0)
+        self.assertIn("沿用上次成功值", message.build_text(fresh))
 
 
 if __name__ == "__main__":

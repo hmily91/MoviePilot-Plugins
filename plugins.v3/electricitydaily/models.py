@@ -127,6 +127,7 @@ class Report:
     missing: list[str] = field(default_factory=list)
     fetched_at: str = ""
     balance_from_cache: bool = False
+    balance_stale_days: int = 0  # 余额来自缓存且已过期的天数；0 表示实时或未过期
 
     def add_missing(self, name: str) -> None:
         if name not in self.missing:

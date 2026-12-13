@@ -86,7 +86,7 @@ class ElectricityDaily(_PluginBase):
     plugin_name = "电费日报"
     plugin_desc = "每日模拟网上国网 App 登录取数，推送用电量、余额与阶梯电量剩余，避开网页限流。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.1.2"
+    plugin_version = "1.1.3"
     plugin_author = "hmily"
     author_url = "https://github.com/hmily91/MoviePilot-Plugins"
     plugin_config_prefix = "electricitydaily_"
@@ -405,7 +405,7 @@ class ElectricityDaily(_PluginBase):
 
     # ── 余额缓存：c16/f01 常被服务端限流（101005/S1005），取到就存、失败就回退 ──
     _BALANCE_CACHE_KEY = "balance_cache"
-    _BALANCE_TTL_S = 3 * 86400  # 3 天；限流窗口通常几小时到一天，足够兜底
+    _BALANCE_TTL_S = 3 * 86400  # 3 天后标注"已过期"，但缓存值仍继续沿用，不再回落暂无数据
 
     def _load_balance_cache(self) -> dict[str, Any]:
         try:
@@ -414,19 +414,24 @@ class ElectricityDaily(_PluginBase):
             return {}
         return data if isinstance(data, dict) else {}
 
-    def _cached_balance(self, cons_no: str, cache: dict[str, Any]) -> dict[str, float | None] | None:
-        """缓存未过期且有该户号则返回余额三元组，否则 None。"""
+    def _cached_balance(self, cons_no: str, cache: dict[str, Any]) -> dict[str, Any] | None:
+        """有该户号缓存就返回（含缓存天数 age_days）。
+
+        缓存"过期"不再等于失效：国网余额接口可能连续多天限流，此时宁可继续显示
+        上次成功值并标注已过期天数，也不要显示"暂无数据"——旧值至少是真实取到过的。
+        只有从未成功取到过（根本没缓存）才回落到暂无数据。
+        """
         import time as _time
-        saved = float(cache.get("saved_at") or 0)
-        if not saved or _time.time() - saved > self._BALANCE_TTL_S:
-            return None
         item = (cache.get("items") or {}).get(cons_no)
         if not isinstance(item, dict) or item.get("balance") is None:
             return None
+        saved = float(cache.get("saved_at") or 0)
+        age_days = max(0, int((_time.time() - saved) // 86400)) if saved else 0
         return {
             "balance": float(item["balance"]),
             "month_fee": item.get("month_fee"),
             "history_owe": item.get("history_owe"),
+            "age_days": age_days,
         }
 
     @staticmethod
@@ -542,9 +547,15 @@ class ElectricityDaily(_PluginBase):
                         report.month_fee = cached_bal.get("month_fee")
                         report.history_owe = cached_bal.get("history_owe")
                         report.balance_from_cache = True
+                        age_days = int(cached_bal.get("age_days") or 0)
+                        if age_days * 86400 > self._BALANCE_TTL_S:
+                            report.balance_stale_days = age_days
+                            logger.warning("电费日报：户号 %s 余额缓存已过期 %d 天，继续沿用 %.2f 元（仅供参考）",
+                                           cons_no[-4:], age_days, report.balance)
+                        else:
+                            logger.info("电费日报：户号 %s 余额沿用缓存 %.2f 元",
+                                        cons_no[-4:], report.balance)
                         report.missing = [m for m in report.missing if m != "账户余额"]
-                        logger.info("电费日报：户号 %s 余额沿用缓存 %.2f 元",
-                                    cons_no[-4:], report.balance)
                 # 1) 优先用缓存的阶梯（免登录、避开网页限流）
                 cached = self._cached_ladder(cons_no, year_month, ladder_cache)
                 if cached:

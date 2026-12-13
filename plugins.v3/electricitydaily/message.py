@@ -47,7 +47,10 @@ def build_text(report: Report) -> str:
     lines.append("**账户**")
     balance_text = _num(report.balance, " 元")
     if report.balance_from_cache:
-        balance_text += "（沿用上次成功值）"
+        if report.balance_stale_days > 0:
+            balance_text += f"（缓存已过期 {report.balance_stale_days} 天，仅供参考，请留意国网接口恢复）"
+        else:
+            balance_text += "（沿用上次成功值）"
     lines.append(f"- 账户余额：{balance_text}")
     lines.append(f"- 本月已产生电费：{_num(report.month_fee, ' 元')}")
     if report.history_owe is not None and report.history_owe > 0:
